@@ -464,20 +464,23 @@ class CloudflareSolver:
 
             logger.info(f"Starting challenge solve: {url}")
 
+            task = {
+                "type": "CloudflareTask",
+                "websiteURL": url,
+                "linksocks": {
+                    "url": self._linksocks_config["url"],
+                    "token": self._linksocks_config["connector_token"],
+                },
+            }
+            if html:
+                # Reuse the caller's challenge page so the executor does not
+                # refetch from its own exit and miss the challenge.
+                task["html"] = html
+
             with Session(verify=False, proxy=self.api_proxy) as api_session:
                 resp = api_session.post(
                     f"{self.api_base}/api/createTask",
-                    json={
-                        "apiKey": self.api_key,
-                        "task": {
-                            "type": "CloudflareTask",
-                            "websiteURL": url,
-                            "linksocks": {
-                                "url": self._linksocks_config["url"],
-                                "token": self._linksocks_config["connector_token"],
-                            },
-                        },
-                    },
+                    json={"apiKey": self.api_key, "task": task},
                 )
                 _raise_for_status(resp)
                 data = resp.json()

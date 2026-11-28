@@ -22,6 +22,7 @@ from curl_cffi.requests import Headers
 from .async_client import AsyncCloudflareSolver
 from .detection import Detection, detect as detect_challenge
 from .exceptions import CFSolverProxyError
+from .header_utils import align_client_hints
 
 logger = logging.getLogger(__name__)
 
@@ -273,6 +274,7 @@ class CloudAPIProxyAddon:
         solve: bool,
         user_agent: Optional[str] = None,
         cf_clearance: Optional[str] = None,
+        challenge_html: Optional[str] = None,
     ) -> Optional[http.Response]:
         """Fetch URL using AsyncCloudflareSolver and return mitmproxy Response."""
         try:
@@ -284,6 +286,7 @@ class CloudAPIProxyAddon:
                 headers["Cookie"] = "; ".join(cookie_headers)
             if user_agent:
                 headers["User-Agent"] = user_agent
+                align_client_hints(headers, user_agent)
 
             if cf_clearance:
                 # Ensure cf_clearance is present for this fetch
@@ -306,6 +309,7 @@ class CloudAPIProxyAddon:
                 allow_redirects=False,
                 solve=solve,
                 on_challenge=not solve,
+                challenge_html=challenge_html,
                 # Only the proxy cache validates the response before storing clearance.
                 use_cache=False,
                 _preserve_cookie_header=True,
@@ -440,6 +444,7 @@ class CloudAPIProxyAddon:
                         stored_ua, stored_cf = stored
                         if stored_ua:
                             flow.request.headers["User-Agent"] = stored_ua
+                            align_client_hints(flow.request.headers, stored_ua)
                         self.inject_cookie(flow, "cf_clearance", stored_cf)
                         logger.debug(
                             f"[Cache HIT fallback] Injected cf_clearance for {host}"
@@ -558,7 +563,12 @@ class CloudAPIProxyAddon:
                     f"Detected Cloudflare challenge for {url}, solving via cloud API..."
                 )
 
-                solved_response = await self._fetch_via_solver(flow, url, solve=True)
+                solved_response = await self._fetch_via_solver(
+                    flow,
+                    url,
+                    solve=True,
+                    challenge_html=flow.response.get_text(strict=False),
+                )
                 if not solved_response:
                     logger.error(
                         "Challenge solve failed: solver fetch returned no response"

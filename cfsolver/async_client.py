@@ -35,6 +35,7 @@ from curl_cffi.requests import AsyncSession, Headers, Response
 from pywssocks import WSSocksClient
 
 from .detection import is_challenge_response
+from .header_utils import align_client_hints
 from .tls_utils import is_fingerprint_incompatibility_error, sanitize_ja3
 
 from .exceptions import (
@@ -442,19 +443,23 @@ class AsyncCloudflareSolver:
 
             logger.info(f"Starting challenge solve: {url}")
 
+            task = {
+                "type": "CloudflareTask",
+                "websiteURL": url,
+                "linksocks": {
+                    "url": self._linksocks_config["url"],
+                    "token": self._linksocks_config["connector_token"],
+                },
+            }
+            if html:
+                # Let the executor reuse the challenge page the caller already
+                # fetched; otherwise it refetches from its own exit and may not
+                # be served a challenge at all.
+                task["html"] = html
+
             resp = await self._api_client.post(
                 f"{self.api_base}/api/createTask",
-                json={
-                    "apiKey": self.api_key,
-                    "task": {
-                        "type": "CloudflareTask",
-                        "websiteURL": url,
-                        "linksocks": {
-                            "url": self._linksocks_config["url"],
-                            "token": self._linksocks_config["connector_token"],
-                        },
-                    },
-                },
+                json={"apiKey": self.api_key, "task": task},
             )
             _raise_for_status(resp)
             data = resp.json()
@@ -706,6 +711,7 @@ class AsyncCloudflareSolver:
         user_agent = session.headers.get("User-Agent")
         if user_agent:
             headers["User-Agent"] = user_agent
+            align_client_hints(headers, user_agent)
         return {**kwargs, "headers": headers}
 
     async def request(
@@ -716,6 +722,7 @@ class AsyncCloudflareSolver:
         solve: Optional[bool] = None,
         on_challenge: Optional[bool] = None,
         use_cache: Optional[bool] = None,
+        challenge_html: Optional[str] = None,
         _preserve_cookie_header: bool = False,
         **kwargs,
     ) -> Response:
@@ -728,6 +735,8 @@ class AsyncCloudflareSolver:
             solve: Override instance-level solve setting for this request
             on_challenge: Override instance-level on_challenge setting for this request
             use_cache: Override instance-level use_cache setting for this request
+            challenge_html: Challenge page the caller already received; passed to
+                the remote executor so it does not have to refetch the URL.
             **kwargs: Additional arguments passed to curl_cffi session.request()
 
         Returns:
@@ -775,7 +784,9 @@ class AsyncCloudflareSolver:
         if not _on_challenge:
             # Always pre-solve
             try:
-                await self._solve_challenge(url, use_cache=_use_cache)
+                await self._solve_challenge(
+                    url, challenge_html, use_cache=_use_cache
+                )
                 session = await self._get_session()
                 if _preserve_cookie_header:
                     kwargs = self._forwarded_headers_after_solve(kwargs, session, url)
@@ -801,6 +812,7 @@ class AsyncCloudflareSolver:
         solve: Optional[bool] = None,
         on_challenge: Optional[bool] = None,
         use_cache: Optional[bool] = None,
+        challenge_html: Optional[str] = None,
         **kwargs,
     ) -> Response:
         return await self.request(
@@ -809,6 +821,7 @@ class AsyncCloudflareSolver:
             solve=solve,
             on_challenge=on_challenge,
             use_cache=use_cache,
+            challenge_html=challenge_html,
             **kwargs,
         )
 
