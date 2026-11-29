@@ -34,6 +34,14 @@ def _is_cleared_response(response: http.Response) -> bool:
     return not detect_challenge(response)
 
 
+# How many solve rounds one challenge may consume before the host is declared
+# unsolvable. A single round frequently flakes: the transparent relay drops
+# part of the executor's connections, and the first fetch after a solve can
+# still see the challenge. The SDK's own client path needs a second round in
+# exactly those cases, so the proxy retries too.
+_SOLVE_MAX_ROUNDS = 3
+
+
 def _find_cookie_value(cookies, name: str, url: str) -> Optional[str]:
     """Read a cookie for the URL's host without domain ambiguity.
 
@@ -569,6 +577,19 @@ class CloudAPIProxyAddon:
                     solve=True,
                     challenge_html=flow.response.get_text(strict=False),
                 )
+                for retry in range(1, _SOLVE_MAX_ROUNDS):
+                    if solved_response is None or _is_cleared_response(solved_response):
+                        break
+                    logger.warning(
+                        f"[Solve retry {retry}/{_SOLVE_MAX_ROUNDS - 1}] {host} not "
+                        f"cleared yet: HTTP {solved_response.status_code}"
+                    )
+                    solved_response = await self._fetch_via_solver(
+                        flow,
+                        url,
+                        solve=True,
+                        challenge_html=solved_response.get_text(strict=False) or None,
+                    )
                 if not solved_response:
                     logger.error(
                         "Challenge solve failed: solver fetch returned no response"
