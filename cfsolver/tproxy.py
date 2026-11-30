@@ -577,13 +577,23 @@ class CloudAPIProxyAddon:
                     solve=True,
                     challenge_html=flow.response.get_text(strict=False),
                 )
-                for retry in range(1, _SOLVE_MAX_ROUNDS):
-                    if solved_response is None or _is_cleared_response(solved_response):
-                        break
-                    logger.warning(
-                        f"[Solve retry {retry}/{_SOLVE_MAX_ROUNDS - 1}] {host} not "
-                        f"cleared yet: HTTP {solved_response.status_code}"
+                round_no = 1
+                while True:
+                    cleared = solved_response is not None and _is_cleared_response(
+                        solved_response
                     )
+                    status = (
+                        getattr(solved_response, "status_code", None)
+                        if solved_response is not None
+                        else None
+                    )
+                    logger.info(
+                        f"[Solve round {round_no}/{_SOLVE_MAX_ROUNDS}] {host}: "
+                        f"HTTP {status} cleared={cleared}"
+                    )
+                    if cleared or round_no >= _SOLVE_MAX_ROUNDS:
+                        break
+                    round_no += 1
                     solved_response = await self._fetch_via_solver(
                         flow,
                         url,

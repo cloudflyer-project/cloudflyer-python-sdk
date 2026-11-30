@@ -511,6 +511,20 @@ class AsyncCloudflareSolver:
             if user_agent:
                 session.headers["User-Agent"] = user_agent
 
+            effective = (
+                "solver-fingerprints"
+                if (self._ja3 or self._akamai)
+                else f"impersonate={self.impersonate}"
+            )
+            logger.info(
+                "[diag] solver result: ja3=%s akamai=%s ua=%s cookies=%s -> session=%s",
+                f"len{len(ja3_text)}" if ja3_text else "MISSING",
+                f"len{len(akamai_text)}" if akamai_text else "MISSING",
+                "set" if user_agent else "MISSING",
+                len(cookies) if isinstance(cookies, dict) else -1,
+                effective,
+            )
+
             # Save to cache
             if _use_cache:
                 await self._save_to_cache(
