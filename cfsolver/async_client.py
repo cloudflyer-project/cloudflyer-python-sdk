@@ -24,8 +24,10 @@ Copyright (c) 2024 CloudFlyer Team. MIT License.
 """
 
 import asyncio
+import hashlib
 import logging
 import os
+import re
 import time
 from typing import Optional, Dict, Any, Tuple, Iterable
 from urllib.parse import urlparse, unquote
@@ -47,6 +49,45 @@ from .exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _replay_debug_options() -> dict:
+    if os.getenv("CFSOLVER_DEBUG_REPLAY", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return {}
+
+    def log_outgoing_headers(kind: int, data: bytes) -> None:
+        if kind != 2:
+            return
+        try:
+            headers: Dict[str, str] = {}
+            cookie_names = []
+            for line in data.decode("iso-8859-1").splitlines():
+                if line.lower().startswith(":authority:"):
+                    headers["host"] = line[len(":authority:"):].strip()
+                    continue
+                name, sep, value = line.partition(":")
+                if not sep:
+                    continue
+                name = name.strip().lower()
+                if name == "cookie":
+                    for part in value.split(";"):
+                        key, sep, _ = part.strip().partition("=")
+                        if sep and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", key):
+                            cookie_names.append(key)
+                elif name in ("host", "user-agent", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"):
+                    headers[name] = value.strip()[:256]
+            if headers.get("host"):
+                logger.info(
+                    "[replay-wire] host=%r ua=%r hints=%r mobile=%r platform=%r cookies=%s",
+                    headers.get("host"), headers.get("user-agent"),
+                    headers.get("sec-ch-ua"), headers.get("sec-ch-ua-mobile"),
+                    headers.get("sec-ch-ua-platform"), cookie_names,
+                )
+        except Exception:
+            logger.debug("[replay-wire] Could not inspect outgoing headers", exc_info=True)
+
+    return {CurlOpt.VERBOSE: 1, CurlOpt.DEBUGFUNCTION: log_outgoing_headers}
+
 
 # Global cache for clearance data (shared across instances)
 _clearance_cache: Dict[str, Dict[str, Any]] = {}
@@ -189,12 +230,14 @@ class AsyncCloudflareSolver:
                     proxy=self.user_proxy,
                     ja3=self._ja3,
                     akamai=self._akamai,
+                    curl_options=_replay_debug_options(),
                 )
             else:
                 self._session = AsyncSession(
                     verify=False,
                     proxy=self.user_proxy,
                     impersonate=self.impersonate,
+                    curl_options=_replay_debug_options(),
                 )
         return self._session
 
@@ -516,14 +559,24 @@ class AsyncCloudflareSolver:
                 if (self._ja3 or self._akamai)
                 else f"impersonate={self.impersonate}"
             )
+            cookie_names = (
+                ",".join(sorted(str(k) for k in cookies)) if isinstance(cookies, dict) else ""
+            )
             logger.info(
-                "[diag] solver result: ja3=%s akamai=%s ua=%s cookies=%s -> session=%s",
+                "[diag] solver result: ja3=%s akamai=%s ua=%s cookies=%s[%s] -> session=%s",
                 f"len{len(ja3_text)}" if ja3_text else "MISSING",
                 f"len{len(akamai_text)}" if akamai_text else "MISSING",
                 "set" if user_agent else "MISSING",
                 len(cookies) if isinstance(cookies, dict) else -1,
+                cookie_names[:120],
                 effective,
             )
+            if _replay_debug_options():
+                logger.info(
+                    "[replay-config] ja3_sha256=%s akamai_sha256=%s",
+                    hashlib.sha256(self._ja3.encode()).hexdigest()[:12] if self._ja3 else "none",
+                    hashlib.sha256(self._akamai.encode()).hexdigest()[:12] if self._akamai else "none",
+                )
 
             # Save to cache
             if _use_cache:
@@ -680,7 +733,7 @@ class AsyncCloudflareSolver:
         options = {
             "verify": False,
             "proxy": self.user_proxy,
-            "curl_options": {CurlOpt.COOKIE: cookie_header},
+            "curl_options": {**_replay_debug_options(), CurlOpt.COOKIE: cookie_header},
         }
         if self._ja3 or self._akamai:
             options.update(ja3=self._ja3, akamai=self._akamai)
@@ -711,17 +764,19 @@ class AsyncCloudflareSolver:
     @staticmethod
     def _forwarded_headers_after_solve(kwargs, session, url):
         headers = Headers(kwargs.get("headers"))
-        cookie_header = headers.get("Cookie")
+        cookie_header = headers.get("Cookie", "")
         domain = urlparse(url).hostname
-        if cookie_header and session.cookies.get("cf_clearance", domain=domain):
+        clearance = (
+            session.cookies.get("cf_clearance", domain=domain, path="/")
+            if domain else None
+        )
+        if clearance:
             remaining = [
                 part.strip() for part in cookie_header.split(";")
                 if part.strip() and part.partition("=")[0].strip() != "cf_clearance"
             ]
-            if remaining:
-                headers["Cookie"] = "; ".join(remaining)
-            else:
-                headers.pop("Cookie", None)
+            remaining.append(f"cf_clearance={clearance}")
+            headers["Cookie"] = "; ".join(remaining)
         user_agent = session.headers.get("User-Agent")
         if user_agent:
             headers["User-Agent"] = user_agent

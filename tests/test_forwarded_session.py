@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from types import SimpleNamespace
@@ -225,3 +226,84 @@ def test_rejected_solve_does_not_populate_sdk_clearance_cache(challenge_server, 
                 _clearance_cache.pop(key, None)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_replay_debug_logs_wire_cookie_names_without_values(
+    challenge_server, monkeypatch, caplog, forwarded
+):
+    url, requests = challenge_server
+    monkeypatch.setenv("CFSOLVER_DEBUG_REPLAY", "1")
+    caplog.set_level(logging.INFO, logger="cfsolver.async_client")
+
+    async def run():
+        async with AsyncCloudflareSolver("test", use_cache=False) as solver:
+            session = await solver._get_session()
+            if not forwarded:
+                session.cookies.set("institution_session", "valid", domain="127.0.0.1")
+            session.cookies.set("tracking", "sensitive-cookie-value", domain="127.0.0.1")
+
+            async def solve(url, html=None, use_cache=None):
+                session = await solver._get_session()
+                session.cookies.set("cf_clearance", "solved", domain="127.0.0.1")
+                session.headers["User-Agent"] = "solved-agent"
+
+            monkeypatch.setattr(solver, "_solve_challenge", solve)
+            addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
+            addon._solver = solver
+            headers = {"User-Agent": "browser-agent"}
+            if forwarded:
+                headers["Cookie"] = "institution_session=valid; cf_clearance=old"
+            flow = SimpleNamespace(request=SimpleNamespace(
+                method="GET", headers=request_headers(headers), content=b""
+            ))
+            return await addon._fetch_via_solver(flow, url, solve=True)
+
+    response = asyncio.run(run())
+    assert response.status_code == 200
+    assert "cf_clearance=solved" in requests[0][0]
+    records = [record.getMessage() for record in caplog.records if "[replay-wire]" in record.getMessage()]
+    assert len(records) == 1
+    for name in ("cf_clearance", "institution_session", "tracking"):
+        assert name in records[0]
+    assert "solved-agent" in records[0]
+    assert "sensitive-cookie-value" not in records[0]
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_proxy_solve_sends_only_latest_clearance_for_overlapping_domains(
+    challenge_server, monkeypatch, forwarded
+):
+    proxy_url, requests = challenge_server
+    target = "http://advanced.wiley.test/article"
+
+    async def run():
+        async with AsyncCloudflareSolver("test", proxy=proxy_url, use_cache=False) as solver:
+            session = await solver._get_session()
+            session.cookies.set("cf_clearance", "parent-old", domain=".wiley.test")
+            if not forwarded:
+                session.cookies.set("institution_session", "valid", domain="advanced.wiley.test")
+
+            async def solve(url, html=None, use_cache=None):
+                session = await solver._get_session()
+                session.cookies.set("cf_clearance", "solved", domain="advanced.wiley.test")
+                session.headers["User-Agent"] = "solved-agent"
+
+            monkeypatch.setattr(solver, "_solve_challenge", solve)
+            addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
+            addon._solver = solver
+            headers = {"User-Agent": "browser-agent"}
+            if forwarded:
+                headers["Cookie"] = "institution_session=valid; cf_clearance=forwarded-old"
+            flow = SimpleNamespace(request=SimpleNamespace(
+                method="GET", headers=request_headers(headers), content=b""
+            ))
+            response = await addon._fetch_via_solver(flow, target, solve=True)
+            return response, list(session.cookies.jar)
+
+    response, cookies = asyncio.run(run())
+    assert response.status_code == 200
+    sent = [part.strip() for part in requests[0][0].split(";")]
+    assert [part for part in sent if part.startswith("cf_clearance=")] == ["cf_clearance=solved"]
+    assert "institution_session=valid" in sent
+    assert any(cookie.domain == ".wiley.test" and cookie.value == "parent-old" for cookie in cookies)

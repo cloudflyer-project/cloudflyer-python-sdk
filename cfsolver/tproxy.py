@@ -8,6 +8,7 @@ a local browser instance.
 
 import asyncio
 import logging
+import os
 import socket
 import threading
 import time
@@ -32,6 +33,11 @@ def _is_cleared_response(response: http.Response) -> bool:
     if not 200 <= response.status_code < 400:
         return False
     return not detect_challenge(response)
+
+
+def _debug_replay_enabled() -> bool:
+    """CFSOLVER_DEBUG_REPLAY=1 traces every solver replay request/response."""
+    return os.environ.get("CFSOLVER_DEBUG_REPLAY", "") not in ("", "0", "false", "False")
 
 
 # How many solve rounds one challenge may consume before the host is declared
@@ -322,6 +328,20 @@ class CloudAPIProxyAddon:
                 use_cache=False,
                 _preserve_cookie_header=True,
             )
+
+            if _debug_replay_enabled():
+                try:
+                    is_challenge = resp.headers.get("cf-mitigated", "").lower() == "challenge"
+                    logger.info(
+                        "[replay] host=%r status=%s cf-mitigated=%r content-type=%r challenge=%s",
+                        urlparse(url).hostname,
+                        resp.status_code,
+                        resp.headers.get("cf-mitigated", ""),
+                        resp.headers.get("content-type", ""),
+                        is_challenge,
+                    )
+                except Exception as exc:  # diagnostics must never break the solve
+                    logger.debug(f"[replay] debug logging failed: {exc}")
 
             return http.Response.make(
                 resp.status_code, resp.content, resp.headers.raw
