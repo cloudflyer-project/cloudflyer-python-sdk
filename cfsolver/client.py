@@ -637,13 +637,23 @@ class CloudflareSolver:
 
         return float(data.get("balance", 0))
 
-    def solve_turnstile(self, url: str, sitekey: str) -> str:
+    def solve_turnstile(
+        self,
+        url: str,
+        sitekey: str,
+        *,
+        action: Optional[str] = None,
+        use_linksocks: bool = False,
+    ) -> str:
         """
         Solve a Turnstile challenge and return the token.
 
         Args:
             url: The website URL containing the Turnstile widget
             sitekey: The Turnstile sitekey (found in the page's cf-turnstile element)
+            action: Optional action configured on the site's Turnstile widget
+            use_linksocks: Route the solver browser through this client's network
+                using LinkSocks.
 
         Returns:
             The solved Turnstile token to submit with your form
@@ -654,16 +664,31 @@ class CloudflareSolver:
         """
         logger.info(f"Starting Turnstile solve: {url}")
 
+        task = {
+            "type": "TurnstileTask",
+            "websiteURL": url,
+            "websiteKey": sitekey,
+        }
+        if action:
+            task["action"] = action
+        if use_linksocks:
+            self._connect()
+            config = self._linksocks_config or {}
+            if not self.is_connected() or not config.get("connector_token"):
+                raise CFSolverConnectionError(
+                    "LinkSocks is required for this Turnstile solve but is unavailable"
+                )
+            task["linksocks"] = {
+                "url": config["url"],
+                "token": config["connector_token"],
+            }
+
         with Session(verify=False, proxy=self.api_proxy) as api_session:
             resp = api_session.post(
                 f"{self.api_base}/api/createTask",
                 json={
                     "apiKey": self.api_key,
-                    "task": {
-                        "type": "TurnstileTask",
-                        "websiteURL": url,
-                        "websiteKey": sitekey,
-                    },
+                    "task": task,
                 },
             )
             _raise_for_status(resp)
