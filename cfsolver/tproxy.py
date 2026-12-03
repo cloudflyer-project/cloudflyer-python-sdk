@@ -597,6 +597,7 @@ class CloudAPIProxyAddon:
                     solve=True,
                     challenge_html=flow.response.get_text(strict=False),
                 )
+                last_challenge_html = flow.response.get_text(strict=False) or None
                 round_no = 1
                 while True:
                     cleared = solved_response is not None and _is_cleared_response(
@@ -614,11 +615,25 @@ class CloudAPIProxyAddon:
                     if cleared or round_no >= _SOLVE_MAX_ROUNDS:
                         break
                     round_no += 1
+                    # A round can die at the transport level (target edges
+                    # occasionally drop the TLS connect; solver replays then
+                    # fail with `curl (35) TLS connect error`), leaving
+                    # solved_response None. Spend another round instead of
+                    # crashing on the missing body, and keep feeding the last
+                    # known challenge page to the solver.
+                    if solved_response is not None:
+                        try:
+                            last_challenge_html = (
+                                solved_response.get_text(strict=False)
+                                or last_challenge_html
+                            )
+                        except Exception:
+                            pass
                     solved_response = await self._fetch_via_solver(
                         flow,
                         url,
                         solve=True,
-                        challenge_html=solved_response.get_text(strict=False) or None,
+                        challenge_html=last_challenge_html,
                     )
                 if not solved_response:
                     logger.error(

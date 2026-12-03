@@ -415,6 +415,28 @@ class TestProxyClearanceCache:
         assert addon.get_cf_clearance("example.com", "test-agent") is None
 
     @pytest.mark.asyncio
+    async def test_transport_dead_round_consumes_retry_instead_of_crashing(self):
+        from unittest.mock import AsyncMock
+        from mitmproxy import http
+        from cfsolver.tproxy import CloudAPIProxyAddon
+
+        addon = CloudAPIProxyAddon(api_key="test-key")
+        flow = self._flow()
+        cleared = http.Response.make(200, b"<html>article</html>", {"Content-Type": "text/html"})
+        # A round can die at the transport level (replay raises -> None);
+        # the next round must retry instead of crashing on the missing body.
+        addon._fetch_via_solver = AsyncMock(side_effect=[None, cleared])
+        addon._try_extract_clearance_from_solver = AsyncMock(
+            return_value=("test-agent", "fresh-clearance")
+        )
+
+        await addon.response(flow)
+
+        assert flow.response.status_code == 200
+        assert addon._fetch_via_solver.await_count == 2
+        assert addon.get_cf_clearance("example.com", "test-agent") == "fresh-clearance"
+
+    @pytest.mark.asyncio
     async def test_extract_clearance_matches_requested_host(self):
         from types import SimpleNamespace
         from curl_cffi.requests import Cookies
