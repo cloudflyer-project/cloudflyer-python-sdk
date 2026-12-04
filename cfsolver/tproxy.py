@@ -47,6 +47,31 @@ def _debug_replay_enabled() -> bool:
 # exactly those cases, so the proxy retries too.
 _SOLVE_MAX_ROUNDS = 3
 
+# How many times a mitmproxy-synthesized upstream connection failure may be
+# re-issued through the solver client before giving up. Measured 2026-12-04:
+# the local Windows resolver intermittently threw [Errno 11001] getaddrinfo
+# failed for education-network hosts while resolving them fine seconds
+# earlier, and the raw 502 page reached the browser.
+_CONNECT_RETRY_ROUNDS = 3
+
+
+def _is_connect_error_page(response: http.Response) -> bool:
+    """True for mitmproxy's synthesized upstream-connect failure page."""
+    try:
+        if response is None or int(getattr(response, "status_code", 0) or 0) != 502:
+            return False
+        body = response.get_text(strict=False) or ""
+        markers = (
+            "getaddrinfo failed",
+            "Name or service not known",
+            "Temporary failure in name resolution",
+            "Server disconnected",
+            "[WinError",
+        )
+        return any(marker in body for marker in markers)
+    except Exception:
+        return False
+
 
 def _find_cookie_value(cookies, name: str, url: str) -> Optional[str]:
     """Read a cookie for the URL's host without domain ambiguity.
@@ -528,6 +553,31 @@ class CloudAPIProxyAddon:
                 )
             )
         ):
+            return
+
+        # mitmproxy synthesizes a 502 page when the upstream connect fails
+        # (e.g. the local resolver intermittently throws [Errno 11001]
+        # getaddrinfo failed). Re-issue through the solver client, which
+        # resolves and connects on its own path, before exposing the raw
+        # failure to the client.
+        if _is_connect_error_page(flow.response):
+            logger.info(
+                f"[Connect retry] {flow.request.pretty_url} failed at connect; re-issuing"
+            )
+            for attempt in range(_CONNECT_RETRY_ROUNDS):
+                await asyncio.sleep(0.4 * (attempt + 1))
+                retry = await self._fetch_via_solver(
+                    flow, flow.request.pretty_url, solve=True
+                )
+                if retry is not None and not _is_connect_error_page(retry):
+                    flow.response = retry
+                    logger.info(
+                        f"[Connect retry] {flow.request.pretty_url} recovered on attempt {attempt + 1}"
+                    )
+                    return
+            logger.error(
+                f"[Connect retry] {flow.request.pretty_url} still failing after {_CONNECT_RETRY_ROUNDS} attempts"
+            )
             return
 
         # Check if this is a Cloudflare challenge
