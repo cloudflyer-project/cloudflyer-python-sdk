@@ -204,6 +204,7 @@ class AsyncCloudflareSolver:
         self._client: Optional[WSSocksClient] = None
         self._client_task: Optional[asyncio.Task] = None
         self._linksocks_config: Optional[Dict[str, Any]] = None
+        self._linksocks_connected_at: Optional[float] = None
         self._client_ready = asyncio.Event()
         self._client_failed = asyncio.Event()
 
@@ -311,13 +312,19 @@ class AsyncCloudflareSolver:
             config["url"] = self._normalize_ws_url(config["url"])
         return config
 
-    async def _connect(self, timeout: float = 10.0):
+    async def _connect(self, timeout: float = 10.0, force: bool = False):
         """Establish connection to LinkSocks service.
 
         Args:
             timeout: Maximum time to wait for connection in seconds
+            force: Drop a live client and fetch a new LinkSocks config. The
+                client's internal reconnect loop only retries the token it
+                was built with, so a lapsed token cannot recover without a
+                fresh config.
         """
-        if self._client_task and not self._client_task.done():
+        if force:
+            await self._reset_linksocks()
+        elif self._client_task and not self._client_task.done():
             return
 
         # Clear connection state
@@ -345,6 +352,7 @@ class AsyncCloudflareSolver:
 
             # Set ready flag after wait_ready completes
             self._client_ready.set()
+            self._linksocks_connected_at = time.time()
             logger.info("LinkSocks Provider established")
         except Exception as e:
             logger.error(f"Connection setup failed: {e}")
@@ -369,6 +377,39 @@ class AsyncCloudflareSolver:
             and not self._client_failed.is_set()
         )
 
+    async def _reset_linksocks(self):
+        """Drop the current LinkSocks client so the next connect can fetch a
+        fresh config; the client's own reconnect loop would otherwise retry
+        an expired token forever."""
+        task = self._client_task
+        self._client_task = None
+        self._client = None
+        self._linksocks_config = None
+        self._linksocks_connected_at = None
+        self._client_ready.clear()
+        self._client_failed.clear()
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.debug(f"Ignoring linksocks teardown error: {e}")
+
+    def _linksocks_expired(self, margin: float = 120.0) -> bool:
+        """True when the LinkSocks config is missing or its token TTL is
+        about to lapse (the service issues ttl seconds, default 1800)."""
+        if not self._linksocks_config or self._linksocks_connected_at is None:
+            return True
+        try:
+            ttl = float(self._linksocks_config.get("ttl") or 0)
+        except (TypeError, ValueError):
+            ttl = 0.0
+        if ttl <= 0:
+            return False
+        return time.time() - self._linksocks_connected_at >= max(ttl - margin, ttl * 0.5)
+
     async def ensure_connected(self, timeout: float = 10.0) -> bool:
         """Manually establish connection to LinkSocks before first solve.
 
@@ -381,7 +422,7 @@ class AsyncCloudflareSolver:
             True if connection successful, False otherwise
         """
         try:
-            await self._connect(timeout=timeout)
+            await self._connect(timeout=timeout, force=self._linksocks_expired())
             return self.is_connected()
         except Exception as e:
             logger.error(f"Failed to ensure connection: {e}")
@@ -476,7 +517,7 @@ class AsyncCloudflareSolver:
         _use_cache = self.use_cache if use_cache is None else use_cache
         async with self._lock:
             # Lazy connect: only connect to linksocks when actually solving a challenge
-            await self._connect()
+            await self._connect(force=self._linksocks_expired())
 
             if not self._linksocks_config:
                 error_detail = getattr(self, "_last_connect_error", "connection failed")
@@ -696,7 +737,7 @@ class AsyncCloudflareSolver:
         if action:
             task["action"] = action
         if use_linksocks:
-            await self._connect()
+            await self._connect(force=self._linksocks_expired())
             config = self._linksocks_config or {}
             if not self.is_connected() or not config.get("connector_token"):
                 raise CFSolverConnectionError(

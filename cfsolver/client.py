@@ -169,6 +169,7 @@ class CloudflareSolver:
         self._client: Optional[WSSocksClient] = None
         self._client_thread: Optional[threading.Thread] = None
         self._linksocks_config: Optional[Dict[str, Any]] = None
+        self._linksocks_connected_at: Optional[float] = None
         self._client_ready = threading.Event()
 
         # Session state
@@ -272,13 +273,19 @@ class CloudflareSolver:
                 config["url"] = self._normalize_ws_url(config["url"])
             return config
 
-    def _connect(self, timeout: float = 10.0):
+    def _connect(self, timeout: float = 10.0, force: bool = False):
         """Connect to LinkSocks server.
 
         Args:
             timeout: Maximum time to wait for connection (default: 10 seconds)
+            force: Replace the current client and fetch a new LinkSocks
+                config. The client's internal reconnect loop only retries
+                the token it was built with, so a lapsed token cannot
+                recover without a fresh config.
         """
-        if self._client_thread and self._client_thread.is_alive():
+        if force:
+            self._reset_linksocks()
+        elif self._client_thread and self._client_thread.is_alive():
             return
 
         try:
@@ -319,6 +326,7 @@ class CloudflareSolver:
             self._client_thread.start()
 
             if self._client_ready.wait(timeout=timeout):
+                self._linksocks_connected_at = time.time()
                 logger.info("LinkSocks provider established")
             else:
                 logger.warning(
@@ -332,6 +340,31 @@ class CloudflareSolver:
                 raise CFSolverConnectionError(
                     f"Failed to connect to CloudFlyer service: {e}"
                 )
+
+    def _reset_linksocks(self):
+        """Drop references to the current LinkSocks client so the next connect
+        fetches a fresh config. The retired helper thread cannot be cancelled
+        from outside its event loop; it keeps retrying its expired token until
+        the process exits, which is harmless for the short-lived runs the
+        synchronous client is used for."""
+        self._client_thread = None
+        self._client = None
+        self._linksocks_config = None
+        self._linksocks_connected_at = None
+        self._client_ready.clear()
+
+    def _linksocks_expired(self, margin: float = 120.0) -> bool:
+        """True when the LinkSocks config is missing or its token TTL is
+        about to lapse (the service issues ttl seconds, default 1800)."""
+        if not self._linksocks_config or self._linksocks_connected_at is None:
+            return True
+        try:
+            ttl = float(self._linksocks_config.get("ttl") or 0)
+        except (TypeError, ValueError):
+            ttl = 0.0
+        if ttl <= 0:
+            return False
+        return time.time() - self._linksocks_connected_at >= max(ttl - margin, ttl * 0.5)
 
     def is_connected(self) -> bool:
         """Check if LinkSocks client is currently connected.
@@ -359,7 +392,7 @@ class CloudflareSolver:
             ...     response = solver.get("https://protected-site.com")
         """
         try:
-            self._connect(timeout=timeout)
+            self._connect(timeout=timeout, force=self._linksocks_expired())
             return self.is_connected()
         except Exception as e:
             logger.error(f"Failed to ensure connection: {e}")
@@ -454,7 +487,7 @@ class CloudflareSolver:
         _use_cache = self.use_cache if use_cache is None else use_cache
         with self._lock:
             # Lazy connect: only connect to linksocks when actually solving a challenge
-            self._connect()
+            self._connect(force=self._linksocks_expired())
 
             if not self._linksocks_config:
                 error_detail = getattr(self, "_last_connect_error", "connection failed")
@@ -672,7 +705,7 @@ class CloudflareSolver:
         if action:
             task["action"] = action
         if use_linksocks:
-            self._connect()
+            self._connect(force=self._linksocks_expired())
             config = self._linksocks_config or {}
             if not self.is_connected() or not config.get("connector_token"):
                 raise CFSolverConnectionError(
