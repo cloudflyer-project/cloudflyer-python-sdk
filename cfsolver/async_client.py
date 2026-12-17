@@ -50,6 +50,12 @@ from .exceptions import (
 
 logger = logging.getLogger(__name__)
 
+# Renew the LinkSocks tunnel once 90% of its TTL has elapsed, retrying failed
+# attempts with exponential backoff until the tunnel lapses.
+_LINKSOCKS_RENEW_FRACTION = 0.9
+_LINKSOCKS_RENEW_RETRY_MIN = 1.0
+_LINKSOCKS_RENEW_RETRY_MAX = 30.0
+
 
 def _replay_debug_options() -> dict:
     if os.getenv("CFSOLVER_DEBUG_REPLAY", "").strip().lower() not in ("1", "true", "yes", "on"):
@@ -207,6 +213,7 @@ class AsyncCloudflareSolver:
         self._linksocks_connected_at: Optional[float] = None
         self._client_ready = asyncio.Event()
         self._client_failed = asyncio.Event()
+        self._renew_task: Optional[asyncio.Task] = None
 
         # Session state (lazy initialization)
         self._session: Optional[AsyncSession] = None
@@ -312,6 +319,109 @@ class AsyncCloudflareSolver:
             config["url"] = self._normalize_ws_url(config["url"])
         return config
 
+    async def _renew_linksocks(self) -> Optional[Dict[str, Any]]:
+        """Extend the live tunnel in place via /renewLinkSocks.
+
+        Returns the renewed config, or None when the service no longer
+        recognises the credential (410) so the caller can fetch a fresh one.
+        """
+        if not self._linksocks_config:
+            return None
+        payload = {
+            "url": self._linksocks_config["url"],
+            "token": self._linksocks_config["token"],
+        }
+        if self._linksocks_config.get("connector_token"):
+            payload["connector_token"] = self._linksocks_config["connector_token"]
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        resp = await self._api_client.post(
+            f"{self.api_base}/renewLinkSocks", json=payload, headers=headers
+        )
+        if resp.status_code == 410:
+            return None
+        if resp.status_code != 200:
+            error_detail = f"HTTP {resp.status_code}"
+            try:
+                error_data = resp.json()
+                if isinstance(error_data, dict) and "detail" in error_data:
+                    error_detail = error_data["detail"]
+            except:  # noqa: E722 - mirror _get_linksocks_config error handling
+                error_detail = resp.text or error_detail
+            raise CFSolverConnectionError(
+                f"Failed to renew linksocks config: {error_detail}"
+            )
+        config = resp.json()
+        if "url" in config:
+            config["url"] = self._normalize_ws_url(config["url"])
+        return config
+
+    def _start_renewal(self) -> None:
+        """Arm the background renewal loop when a TTL was reported."""
+        if self._renew_task and not self._renew_task.done():
+            return
+        if self._linksocks_ttl() <= 0:
+            return
+        self._renew_task = asyncio.create_task(self._renew_loop())
+
+    async def _stop_renewal(self) -> None:
+        task = self._renew_task
+        self._renew_task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    def _linksocks_ttl(self) -> float:
+        if not self._linksocks_config:
+            return 0.0
+        try:
+            return float(self._linksocks_config.get("ttl") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    async def _renew_loop(self) -> None:
+        while True:
+            ttl = self._linksocks_ttl()
+            if ttl <= 0 or self._linksocks_connected_at is None:
+                return
+            wait = ttl * _LINKSOCKS_RENEW_FRACTION
+            elapsed = time.time() - self._linksocks_connected_at
+            if elapsed < wait:
+                await asyncio.sleep(wait - elapsed)
+            while True:
+                try:
+                    renewed = await self._renew_linksocks()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(f"LinkSocks tunnel renewal failed: {exc}")
+                    renewed = False
+                if renewed is None:
+                    logger.warning(
+                        "LinkSocks credential is no longer renewable; "
+                        "marking it expired so the next connect rebuilds the tunnel"
+                    )
+                    # Force the next connect() to drop the dead client and fetch
+                    # a fresh tunnel from /getLinkSocks.
+                    self._linksocks_connected_at = 0.0
+                    return
+                if renewed:
+                    self._linksocks_config.update(renewed)
+                    self._linksocks_connected_at = time.time()
+                    logger.info(
+                        f"LinkSocks tunnel renewed in place (ttl={renewed.get('ttl')})"
+                    )
+                    break
+                delay = min(
+                    max(ttl / 10.0, _LINKSOCKS_RENEW_RETRY_MIN),
+                    _LINKSOCKS_RENEW_RETRY_MAX,
+                )
+                await asyncio.sleep(delay)
+            if renewed is None:
+                return
+
     async def _connect(self, timeout: float = 10.0, force: bool = False):
         """Establish connection to LinkSocks service.
 
@@ -354,6 +464,7 @@ class AsyncCloudflareSolver:
             self._client_ready.set()
             self._linksocks_connected_at = time.time()
             logger.info("LinkSocks Provider established")
+            self._start_renewal()
         except Exception as e:
             logger.error(f"Connection setup failed: {e}")
             self._last_connect_error = str(e)
@@ -381,6 +492,7 @@ class AsyncCloudflareSolver:
         """Drop the current LinkSocks client so the next connect can fetch a
         fresh config; the client's own reconnect loop would otherwise retry
         an expired token forever."""
+        await self._stop_renewal()
         task = self._client_task
         self._client_task = None
         self._client = None
@@ -1069,6 +1181,7 @@ class AsyncCloudflareSolver:
         )
 
     async def aclose(self):
+        await self._stop_renewal()
         if self._session:
             try:
                 await self._session.close()
