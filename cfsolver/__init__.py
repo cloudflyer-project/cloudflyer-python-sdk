@@ -1,5 +1,14 @@
 from .client import CloudflareSolver
 from .async_client import AsyncCloudflareSolver
+from .connection_pool import (
+    MODE_DEFAULT,
+    MODE_PINNED,
+    NoPinnedConnection,
+    PinnedConnectionClosed,
+    PinnedConnectionError,
+    PinnedConnectionPool,
+    normalize_mode,
+)
 from .detection import Detection, detect, is_challenge_response
 from .exceptions import (
     CFSolverError,
@@ -18,6 +27,13 @@ __all__ = [
     "Detection",
     "detect",
     "is_challenge_response",
+    "MODE_DEFAULT",
+    "MODE_PINNED",
+    "NoPinnedConnection",
+    "PinnedConnectionClosed",
+    "PinnedConnectionError",
+    "PinnedConnectionPool",
+    "normalize_mode",
     "CFSolverError",
     "CFSolverAPIError",
     "CFSolverChallengeError",

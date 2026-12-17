@@ -7,6 +7,7 @@ a local browser instance.
 """
 
 import asyncio
+import functools
 import logging
 import socket
 import threading
@@ -20,9 +21,20 @@ from mitmproxy import http, options, ctx
 from mitmproxy.tools.dump import DumpMaster
 
 from .async_client import AsyncCloudflareSolver
+from .connection_pool import (
+    MODE_DEFAULT,
+    MODE_PINNED,
+    NoPinnedConnection,
+    PinnedConnectionClosed,
+    PinnedConnectionError,
+    PinnedConnectionPool,
+    normalize_mode,
+)
 from .cookie_utils import find_cookie_value as _find_cookie_value
 from .detection import Detection, detect as detect_challenge
 from .exceptions import CFSolverProxyError
+from .proxy_utils import normalize_pproxy_scheme
+from .site_domains import get_resolver, normalize_host
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +162,8 @@ class CloudAPIProxyAddon:
 
     # Flow metadata key marking a request that carries the skip header
     _SKIP_CACHE_META = "cfsolver_skip_cache"
+    # Flow metadata key marking a request already answered from a pinned connection
+    _PINNED_META = "cfsolver_pinned_response"
     _MAX_CACHE_HOSTS = 1024
     _MAX_USER_AGENTS_PER_HOST = 16
 
@@ -170,6 +184,7 @@ class CloudAPIProxyAddon:
         success_ttl: float = -1,
         failure_ttl: float = 0,
         skip_header: Optional[str] = DEFAULT_SKIP_HEADER,
+        mode: str = MODE_DEFAULT,
     ):
         if success_ttl < -1 or failure_ttl < -1:
             raise ValueError(
@@ -189,6 +204,10 @@ class CloudAPIProxyAddon:
         self.failure_ttl = failure_ttl
         self.rules = [BypassRule(spec) for spec in (rules or [])]
         self.skip_header = (skip_header or "").strip() or None
+        self.mode = normalize_mode(mode)
+        self._pinned_pool = (
+            PinnedConnectionPool(proxy=user_proxy) if self.mode == MODE_PINNED else None
+        )
 
         self.detector = (
             CloudflareDetector(
@@ -210,11 +229,17 @@ class CloudAPIProxyAddon:
         ) = OrderedDict()
         # Failed-solve cooldown: {host: monotonic deadline}
         self.solve_failures: "OrderedDict[str, float]" = OrderedDict()
+        # Solved host -> registrable site domain association (PSL backed)
+        self.site_domains: Dict[str, str] = {}
         self._store_lock = threading.Lock()
 
     def _create_solver(self) -> AsyncCloudflareSolver:
         # A solver owns mutable TLS, UA, cookies and a tunnel. Never share it
         # between flows; only the proxy's explicit clearance policy is shared.
+        kwargs: Dict[str, Any] = {}
+        if self.mode == MODE_PINNED:
+            kwargs["mode"] = MODE_PINNED
+            kwargs["connection_pool"] = self._pinned_pool
         return AsyncCloudflareSolver(
             api_key=self.api_key,
             api_base=self.api_base,
@@ -225,6 +250,7 @@ class CloudAPIProxyAddon:
             on_challenge=True,
             use_cache=False,
             polling_interval=self.polling_interval,
+            **kwargs,
         )
 
     @staticmethod
@@ -247,6 +273,85 @@ class CloudAPIProxyAddon:
             if name.lower() in excluded:
                 del headers[name]
 
+    @staticmethod
+    def _cookie_fields(headers) -> list[str]:
+        """Return every Cookie header field as sent, never comma-joined."""
+        try:
+            return list(headers.get_all("cookie"))
+        except Exception:
+            value = headers.get("Cookie", "")
+            return [value] if value else []
+
+    @classmethod
+    def _join_cookie_fields(cls, fields) -> str:
+        return "; ".join(
+            p.strip() for field in fields for p in field.split(";") if p.strip()
+        )
+
+    def _prepare_forward_headers(
+        self,
+        flow: http.HTTPFlow,
+        *,
+        user_agent: Optional[str] = None,
+        cf_clearance: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Build the headers forwarded to the target for a flow request."""
+        headers = {
+            key: value
+            for key, value in flow.request.headers.items(multi=True)
+            if (not self.skip_header or key.lower() != self.skip_header.lower())
+            and key.lower() != "cookie"
+        }
+        cookie_fields = self._cookie_fields(flow.request.headers)
+        if user_agent:
+            headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+            headers["User-Agent"] = user_agent
+
+        if cf_clearance or cookie_fields:
+            # Ensure cf_clearance is present for this fetch. Multiple Cookie
+            # fields arrive joined with commas in .items(); join with "; ".
+            cookie_parts = [
+                p.strip()
+                for field in cookie_fields
+                for p in field.split(";")
+                if p.strip()
+                and (
+                    not cf_clearance
+                    or not p.strip().lower().startswith("cf_clearance=")
+                )
+            ]
+            if cf_clearance:
+                cookie_parts.append(f"cf_clearance={cf_clearance}")
+            if cookie_parts:
+                headers["Cookie"] = "; ".join(cookie_parts)
+
+        self._remove_hop_by_hop_headers(headers)
+        headers = {k: v for k, v in headers.items() if k.lower() != "host"}
+        return headers
+
+    def _build_mitm_response(
+        self,
+        status_code: int,
+        header_items,
+        content: bytes,
+        method: str,
+    ) -> http.Response:
+        response_headers = http.Headers(
+            (
+                name.encode("utf-8", "surrogateescape"),
+                value.encode("utf-8", "surrogateescape"),
+            )
+            for name, value in header_items
+        )
+        self._remove_hop_by_hop_headers(response_headers)
+        if method == "HEAD" or status_code in (204, 304):
+            # These headers describe the representation, not the empty wire body.
+            response = http.Response.make(status_code)
+            response.headers = response_headers
+            response.raw_content = b""
+            return response
+        return http.Response.make(status_code, content, response_headers)
+
     async def _fetch_via_solver(
         self,
         flow: http.HTTPFlow,
@@ -267,33 +372,9 @@ class CloudAPIProxyAddon:
                     await self._try_extract_clearance_from_solver(url, solver)
                 )
 
-            headers = {
-                key: value
-                for key, value in flow.request.headers.items()
-                if not self.skip_header or key.lower() != self.skip_header.lower()
-            }
-            if user_agent:
-                headers = {
-                    k: v for k, v in headers.items() if k.lower() != "user-agent"
-                }
-                headers["User-Agent"] = user_agent
-
-            if cf_clearance:
-                # Ensure cf_clearance is present for this fetch
-                cookie_val = next(
-                    (v for k, v in headers.items() if k.lower() == "cookie"), ""
-                )
-                headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
-                cookie_parts = [
-                    p.strip()
-                    for p in cookie_val.split(";")
-                    if p.strip() and not p.strip().lower().startswith("cf_clearance=")
-                ]
-                cookie_parts.append(f"cf_clearance={cf_clearance}")
-                headers["Cookie"] = "; ".join(cookie_parts)
-
-            self._remove_hop_by_hop_headers(headers)
-            headers = {k: v for k, v in headers.items() if k.lower() != "host"}
+            headers = self._prepare_forward_headers(
+                flow, user_agent=user_agent, cf_clearance=cf_clearance
+            )
 
             resp = await solver.request(
                 flow.request.method,
@@ -311,21 +392,13 @@ class CloudAPIProxyAddon:
                 if hasattr(resp.headers, "multi_items")
                 else resp.headers.items()
             )
-            response_headers = http.Headers(
-                (
-                    name.encode("utf-8", "surrogateescape"),
-                    value.encode("utf-8", "surrogateescape"),
-                )
-                for name, value in items
-            )
-            self._remove_hop_by_hop_headers(response_headers)
             if flow.request.method == "HEAD" or resp.status_code in (204, 304):
-                # These headers describe the representation, not the empty wire body.
-                response = http.Response.make(resp.status_code)
-                response.headers = response_headers
-                response.raw_content = b""
-                return response
-            return http.Response.make(resp.status_code, resp.content, response_headers)
+                return self._build_mitm_response(
+                    resp.status_code, items, b"", flow.request.method
+                )
+            return self._build_mitm_response(
+                resp.status_code, items, resp.content, flow.request.method
+            )
         except Exception as e:
             logger.error(f"Failed to fetch {url} via solver: {e}")
             return None
@@ -372,42 +445,149 @@ class CloudAPIProxyAddon:
                     snapshot = (ua, cf, solver._ja3, solver._akamai)
             return result, snapshot
 
-    @staticmethod
-    def inject_cookie(flow: http.HTTPFlow, cookie_name: str, cookie_value: str) -> None:
+    def _find_stored_clearance(
+        self, flow: http.HTTPFlow
+    ) -> Optional[Tuple[str, str, str]]:
+        """Resolve (host, user_agent, cf_clearance) from the clearances store."""
+        host = normalize_host(flow.request.host)
+        if not host:
+            return None
+        ua = flow.request.headers.get("User-Agent")
+        with self._store_lock:
+            known_hosts = list(self.cf_clearance_store.keys())
+        candidates = (
+            get_resolver().related_hosts(host, known_hosts) if known_hosts else []
+        )
+        for candidate in candidates:
+            cf = self.get_cf_clearance(candidate, ua) if ua else None
+            if cf:
+                return candidate, ua, cf
+            stored = self.get_cf_clearance_for_host(candidate)
+            if stored:
+                stored_ua, stored_cf = stored
+                return candidate, (stored_ua or ua), stored_cf
+        return None
+
+    async def dispatch_pinned(self, flow: http.HTTPFlow) -> bool:
+        """Answer a flow from a pinned connection when one matches.
+
+        Returns True when the response was produced locally and the flow must
+        not be forwarded upstream. A closed or invalidated pinned connection
+        returns False so the normal flow retries with the stored clearance.
+        """
+        if self.mode != MODE_PINNED or self._pinned_pool is None or self.no_cache:
+            return False
+        if flow.response is not None:
+            return False
+        if flow.metadata.get(self._SKIP_CACHE_META) or self._is_direct(flow):
+            return False
+        found = self._find_stored_clearance(flow)
+        if not found:
+            return False
+        _, user_agent, cf_clearance = found
+        url = flow.request.pretty_url
+        parsed = urlparse(url)
+        host = normalize_host(parsed.hostname or "")
+        if not host:
+            return False
+        scheme = (parsed.scheme or "https").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        headers = self._prepare_forward_headers(
+            flow, user_agent=user_agent, cf_clearance=cf_clearance
+        )
+        body = flow.request.raw_content or None
+        loop = asyncio.get_running_loop()
+        try:
+            response = await loop.run_in_executor(
+                None,
+                functools.partial(
+                    self._pinned_pool.send,
+                    host,
+                    scheme,
+                    port,
+                    flow.request.method,
+                    url,
+                    headers=list(headers.items()),
+                    body=body,
+                    clearance=cf_clearance,
+                    user_agent=user_agent,
+                ),
+            )
+        except NoPinnedConnection:
+            return False
+        except PinnedConnectionClosed:
+            logger.info(
+                "[Pinned] Connection for %s closed; retrying with the stored "
+                "clearance on a new connection",
+                host,
+            )
+            return False
+        except PinnedConnectionError as exc:
+            logger.info(
+                "[Pinned] Send to %s failed (%s); retrying with the stored "
+                "clearance on a new connection",
+                host,
+                exc,
+            )
+            return False
+        except Exception as exc:
+            logger.debug("[Pinned] Dispatch error for %s: %s", host, exc)
+            return False
+
+        if self.detector and self.detector.detect(response, url).is_challenge:
+            logger.info(
+                "[Pinned] Clearance challenge on pinned connection for %s; "
+                "invalidating it and re-solving",
+                host,
+            )
+            self._pinned_pool.invalidate_clearance(cf_clearance, reason=host)
+            return False
+
+        flow.response = self._build_mitm_response(
+            response.status_code,
+            response.headers.multi_items(),
+            response.content,
+            flow.request.method,
+        )
+        flow.metadata[self._PINNED_META] = True
+        logger.debug("[Pinned] Served %s from locked connection", url)
+        return True
+
+    def close(self) -> None:
+        """Close pinned connections owned by this addon context."""
+        pool = self._pinned_pool
+        if pool is not None:
+            pool.close()
+
+    def done(self) -> None:
+        self.close()
+
+    @classmethod
+    def inject_cookie(
+        cls, flow: http.HTTPFlow, cookie_name: str, cookie_value: str
+    ) -> None:
         """Safely inject or update a cookie in the request headers."""
         if not cookie_name or not cookie_value:
             return
-
         try:
-            original_cookie = flow.request.headers.get("Cookie", "")
+            original = cls._join_cookie_fields(cls._cookie_fields(flow.request.headers))
             cookies = []
             cookie_name_lower = cookie_name.lower()
             target_updated = False
-
-            if original_cookie:
-                for part in original_cookie.split(";"):
-                    part = part.strip()
-                    if not part:
-                        continue
-
-                    if "=" in part:
-                        current_name = part.split("=", 1)[0].strip()
-                    else:
-                        current_name = part
-
-                    if current_name.lower() == cookie_name_lower:
-                        if not target_updated:
-                            cookies.append(f"{cookie_name}={cookie_value}")
-                            target_updated = True
-                        continue
-
-                    cookies.append(part)
-
+            for part in original.split(";"):
+                part = part.strip()
+                if not part:
+                    continue
+                current_name = part.split("=", 1)[0].strip() if "=" in part else part
+                if current_name.lower() == cookie_name_lower:
+                    if not target_updated:
+                        cookies.append(f"{cookie_name}={cookie_value}")
+                        target_updated = True
+                    continue
+                cookies.append(part)
             if not target_updated:
                 cookies.append(f"{cookie_name}={cookie_value}")
-
             flow.request.headers["Cookie"] = "; ".join(cookies)
-
         except Exception as e:
             logger.debug(f"Failed to inject cookie {cookie_name}: {e}")
             try:
@@ -451,28 +631,40 @@ class CloudAPIProxyAddon:
         if skip_cache:
             return
 
-        # Inject stored cf_clearance for first request if available (keyed by host and UA)
+        # Inject stored cf_clearance for first request if available (keyed by host and UA).
+        # Lookup walks the PSL hierarchy from the exact host up to its site domain.
         try:
             ua = flow.request.headers.get("User-Agent")
-            host = flow.request.host
-            if ua and host:
-                cf_val = self.get_cf_clearance(host, ua)
-                if cf_val:
-                    self.inject_cookie(flow, "cf_clearance", cf_val)
-                    logger.debug(f"[Cache HIT] Injected cf_clearance for {host}")
-                else:
+            host = normalize_host(flow.request.host)
+            if host:
+                with self._store_lock:
+                    known_hosts = list(self.cf_clearance_store.keys())
+                candidates = (
+                    get_resolver().related_hosts(host, known_hosts)
+                    if known_hosts
+                    else []
+                )
+                for candidate in candidates:
+                    cf_val = self.get_cf_clearance(candidate, ua) if ua else None
+                    if cf_val:
+                        self.inject_cookie(flow, "cf_clearance", cf_val)
+                        logger.debug(
+                            f"[Cache HIT] Injected cf_clearance for {host} from {candidate}"
+                        )
+                        break
                     # Fallback: reuse any stored cf_clearance for this host and align UA
-                    stored = self.get_cf_clearance_for_host(host)
+                    stored = self.get_cf_clearance_for_host(candidate)
                     if stored:
                         stored_ua, stored_cf = stored
                         if stored_ua:
                             flow.request.headers["User-Agent"] = stored_ua
                         self.inject_cookie(flow, "cf_clearance", stored_cf)
                         logger.debug(
-                            f"[Cache HIT fallback] Injected cf_clearance for {host}"
+                            f"[Cache HIT fallback] Injected cf_clearance for {host} from {candidate}"
                         )
-                    else:
-                        logger.debug(f"[Cache MISS] No cf_clearance for {host}")
+                        break
+                else:
+                    logger.debug(f"[Cache MISS] No cf_clearance for {host}")
         except Exception:
             # Do not block on injection errors
             pass
@@ -575,6 +767,15 @@ class CloudAPIProxyAddon:
                     ua, cf, _, _ = clearance
                     self.set_cf_clearance(host, ua, cf)
                     self.clear_solve_failure(host)
+                    if self.mode == MODE_PINNED and self._pinned_pool is not None:
+                        _, _, ja3, akamai = clearance
+                        self._pinned_pool.pin_clearance(
+                            host,
+                            clearance=cf,
+                            user_agent=ua,
+                            ja3=ja3,
+                            akamai=akamai,
+                        )
                     logger.info(f"[Cache STORE] Stored cf_clearance for {host}")
                 else:
                     logger.warning(f"[Cache SKIP] No usable clearance for {host}")
@@ -598,8 +799,10 @@ class CloudAPIProxyAddon:
             return
         if self.success_ttl == 0:
             return
-        key_host = host.lower()
+        key_host = normalize_host(host)
+        site = get_resolver().site(key_host) or key_host
         with self._store_lock:
+            self.site_domains[key_host] = site
             inner = self.cf_clearance_store.get(key_host)
             if inner is None:
                 inner = OrderedDict()
@@ -610,7 +813,8 @@ class CloudAPIProxyAddon:
             while len(inner) > self._MAX_USER_AGENTS_PER_HOST:
                 inner.popitem(last=False)
             while len(self.cf_clearance_store) > self._MAX_CACHE_HOSTS:
-                self.cf_clearance_store.popitem(last=False)
+                evicted, _ = self.cf_clearance_store.popitem(last=False)
+                self.site_domains.pop(evicted, None)
 
     def _clearance_expired(self, stored_at: float) -> bool:
         if self.success_ttl < 0:
@@ -621,7 +825,7 @@ class CloudAPIProxyAddon:
         """Retrieve cf_clearance for host and User-Agent if present."""
         if not host or not user_agent:
             return None
-        key_host = host.lower()
+        key_host = normalize_host(host)
         with self._store_lock:
             inner = self.cf_clearance_store.get(key_host)
             if not inner:
@@ -634,6 +838,7 @@ class CloudAPIProxyAddon:
                 inner.pop(user_agent, None)
                 if not inner:
                     self.cf_clearance_store.pop(key_host, None)
+                    self.site_domains.pop(key_host, None)
                 return None
             inner.move_to_end(user_agent)
             self.cf_clearance_store.move_to_end(key_host)
@@ -643,7 +848,7 @@ class CloudAPIProxyAddon:
         """Get any stored cf_clearance for a host. Returns (user_agent, cf_clearance) tuple."""
         if not host:
             return None
-        key_host = host.lower()
+        key_host = normalize_host(host)
         with self._store_lock:
             inner = self.cf_clearance_store.get(key_host)
             if not inner:
@@ -660,6 +865,7 @@ class CloudAPIProxyAddon:
                 inner.pop(ua, None)
             if not inner:
                 self.cf_clearance_store.pop(key_host, None)
+                self.site_domains.pop(key_host, None)
             elif found:
                 inner.move_to_end(found[0])
                 self.cf_clearance_store.move_to_end(key_host)
@@ -717,17 +923,41 @@ class CloudAPIProxyAddon:
         with self._store_lock:
             if host is None and user_agent is None:
                 self.cf_clearance_store.clear()
+                self.site_domains.clear()
+                return
+            if host is None:
+                for key_host in list(self.cf_clearance_store):
+                    inner = self.cf_clearance_store[key_host]
+                    inner.pop(user_agent, None)
+                    if not inner:
+                        self.cf_clearance_store.pop(key_host, None)
+                        self.site_domains.pop(key_host, None)
                 return
             if host is not None:
-                key_host = host.lower()
+                key_host = normalize_host(host)
                 if key_host in self.cf_clearance_store:
                     if user_agent is None:
                         self.cf_clearance_store.pop(key_host, None)
+                        self.site_domains.pop(key_host, None)
                     else:
                         inner = self.cf_clearance_store.get(key_host, {})
                         inner.pop(user_agent, None)
                         if not inner:
                             self.cf_clearance_store.pop(key_host, None)
+                            self.site_domains.pop(key_host, None)
+
+
+class _PinnedRequestDispatchAddon:
+    """Async hook that answers flows from pinned connections before upstream."""
+
+    def __init__(self, addon: CloudAPIProxyAddon):
+        self.addon = addon
+
+    async def request(self, flow: http.HTTPFlow):
+        try:
+            await self.addon.dispatch_pinned(flow)
+        except Exception as exc:  # pragma: no cover - defensive hook guard
+            logger.debug("Pinned dispatch hook failed: %s", exc)
 
 
 class CloudAPITransparentProxy:
@@ -751,6 +981,7 @@ class CloudAPITransparentProxy:
         success_ttl: float = -1,
         failure_ttl: float = 0,
         skip_header: Optional[str] = DEFAULT_SKIP_HEADER,
+        mode: str = MODE_DEFAULT,
     ):
         self.api_key = api_key
         self.api_base = api_base
@@ -762,10 +993,14 @@ class CloudAPITransparentProxy:
         self.enable_detection = enable_detection
         self.no_cache = no_cache
         self.timeout = timeout
+        self.mode = normalize_mode(mode)
+        get_resolver().ensure_loaded()
 
         # pproxy bridge for SOCKS proxy support
         self._pproxy_server = None
         self._pproxy_thread = None
+        self._pproxy_loop = None
+        self._pproxy_ready = threading.Event()
         self._pproxy_port = None
         self._effective_upstream = None  # The actual upstream proxy for mitmproxy
 
@@ -784,7 +1019,9 @@ class CloudAPITransparentProxy:
             success_ttl=success_ttl,
             failure_ttl=failure_ttl,
             skip_header=skip_header,
+            mode=self.mode,
         )
+        self._pinned_dispatch = _PinnedRequestDispatchAddon(self.addon)
 
         self._master = None
         self._thread = None
@@ -828,6 +1065,7 @@ class CloudAPITransparentProxy:
             )
 
         scheme, host_port, auth = self._parse_proxy_url(socks_proxy)
+        scheme = normalize_pproxy_scheme(scheme)
 
         # Build pproxy remote URI
         if auth:
@@ -842,9 +1080,12 @@ class CloudAPITransparentProxy:
             f"Starting pproxy bridge on port {self._pproxy_port} -> {scheme}://{host_port}"
         )
 
+        self._pproxy_ready.clear()
+
         def run_pproxy():
             pproxy_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(pproxy_loop)
+            self._pproxy_loop = pproxy_loop
 
             try:
                 server = pproxy.Server(local_uri)
@@ -855,32 +1096,67 @@ class CloudAPITransparentProxy:
 
                 handler = pproxy_loop.run_until_complete(server.start_server(args))
                 self._pproxy_server = handler
-
+                self._pproxy_ready.set()
                 pproxy_loop.run_forever()
             except Exception as e:
                 logger.error(f"pproxy error: {e}")
+                self._pproxy_ready.set()
             finally:
-                if self._pproxy_server:
-                    self._pproxy_server.close()
-                pproxy_loop.close()
+                try:
+                    if self._pproxy_server is not None:
+                        self._pproxy_server.close()
+                except Exception:
+                    pass
+                try:
+                    pending = [
+                        t for t in asyncio.all_tasks(pproxy_loop) if not t.done()
+                    ]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        pproxy_loop.run_until_complete(
+                            asyncio.gather(*pending, return_exceptions=True)
+                        )
+                    pproxy_loop.run_until_complete(pproxy_loop.shutdown_asyncgens())
+                except Exception:
+                    pass
+                try:
+                    pproxy_loop.close()
+                except Exception:
+                    pass
 
         self._pproxy_thread = threading.Thread(target=run_pproxy, daemon=True)
         self._pproxy_thread.start()
 
-        # Wait for pproxy to start
-        time.sleep(0.5)
+        if not self._pproxy_ready.wait(timeout=5) or self._pproxy_server is None:
+            self._stop_pproxy_bridge()
+            raise CFSolverProxyError("Failed to start pproxy bridge")
 
         return f"http://127.0.0.1:{self._pproxy_port}"
 
     def _stop_pproxy_bridge(self):
         """Stop the pproxy bridge."""
-        if self._pproxy_server:
+        loop = self._pproxy_loop
+        thread = self._pproxy_thread
+        if loop and not loop.is_closed():
+
+            def _close():
+                try:
+                    if self._pproxy_server is not None:
+                        self._pproxy_server.close()
+                except Exception:
+                    pass
+                loop.stop()
+
             try:
-                self._pproxy_server.close()
+                loop.call_soon_threadsafe(_close)
             except Exception:
                 pass
-            self._pproxy_server = None
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3)
+        self._pproxy_server = None
         self._pproxy_thread = None
+        self._pproxy_loop = None
         self._pproxy_port = None
 
     def start(self):
@@ -888,11 +1164,20 @@ class CloudAPITransparentProxy:
         if self._running:
             raise CFSolverProxyError("Proxy is already running")
 
+        # Load or refresh the Public Suffix List before serving requests.
+        get_resolver().ensure_loaded()
+
         # Determine effective upstream proxy for mitmproxy
         # mitmproxy doesn't support SOCKS5 upstream directly, so we use pproxy as bridge
         if self.user_proxy:
             parsed = urlparse(self.user_proxy)
-            if parsed.scheme.lower() in ("socks5", "socks4", "socks"):
+            if parsed.scheme.lower() in (
+                "socks5",
+                "socks5h",
+                "socks4",
+                "socks4a",
+                "socks",
+            ):
                 # Start pproxy bridge for SOCKS proxy
                 self._effective_upstream = self._start_pproxy_bridge(self.user_proxy)
                 logger.info(
@@ -915,10 +1200,28 @@ class CloudAPITransparentProxy:
                     return
                 loop.default_exception_handler(context)
 
-            self._loop = asyncio.new_event_loop()
-            self._loop.set_exception_handler(_ignore_winerror_64)
-            asyncio.set_event_loop(self._loop)
-            self._loop.run_until_complete(self._run_proxy())
+            loop = asyncio.new_event_loop()
+            self._loop = loop
+            loop.set_exception_handler(_ignore_winerror_64)
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(self._run_proxy())
+            finally:
+                try:
+                    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(
+                            asyncio.gather(*pending, return_exceptions=True)
+                        )
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception:
+                    pass
+                try:
+                    loop.close()
+                except Exception:
+                    pass
 
         self._thread = threading.Thread(target=run_proxy, daemon=True)
         self._thread.start()
@@ -954,6 +1257,8 @@ class CloudAPITransparentProxy:
 
             self._master = DumpMaster(opts)
             self._master.addons.add(self.addon)
+            if self.mode == MODE_PINNED:
+                self._master.addons.add(self._pinned_dispatch)
 
             ctx.options.flow_detail = 0
             ctx.options.termlog_verbosity = "error"
@@ -967,13 +1272,20 @@ class CloudAPITransparentProxy:
         except Exception as e:
             logger.error(f"Error running transparent proxy: {e}")
             self._running = False
-            try:
-                if self._master:
-                    self._master.shutdown()
-            except Exception:
-                pass
             self._started_event.set()
             raise
+        finally:
+            self._running = False
+            master = self._master
+            if master is not None:
+                try:
+                    master._legacy_log_events.uninstall()
+                except Exception:
+                    pass
+                try:
+                    master._termlog_addon and master._termlog_addon.uninstall()
+                except Exception:
+                    pass
 
     def stop(self):
         """Stop the transparent proxy server."""
@@ -981,43 +1293,42 @@ class CloudAPITransparentProxy:
 
         self._running = False
 
-        try:
-            if self._master:
-                self._master.shutdown()
-        except Exception:
-            pass
-
-        # Stop the event loop to unblock the thread
-        if self._loop and self._loop.is_running():
+        master = self._master
+        loop = self._loop
+        if master is not None:
             try:
-                self._loop.call_soon_threadsafe(self._loop.stop)
+                master.shutdown()
             except Exception:
                 pass
 
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=5)
-
-            # Force cleanup if thread didn't exit gracefully
-            if self._thread.is_alive():
-                logger.warning("Proxy thread did not exit gracefully, forcing cleanup")
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=10)
+            if thread.is_alive():
+                logger.warning("Proxy thread did not exit gracefully, canceling tasks")
                 try:
-                    if self._loop and not self._loop.is_closed():
-                        self._loop.call_soon_threadsafe(self._loop.stop)
+                    if loop is not None and not loop.is_closed():
+
+                        def _cancel_all():
+                            for task in asyncio.all_tasks(loop):
+                                task.cancel()
+                            loop.call_later(0.2, loop.stop)
+
+                        loop.call_soon_threadsafe(_cancel_all)
                 except Exception:
                     pass
+                thread.join(timeout=3)
 
-        # Close the loop if it's still open
-        if self._loop and not self._loop.is_closed():
-            try:
-                self._loop.close()
-            except Exception:
-                pass
+        self._thread = None
+        self._loop = None
+        self._master = None
 
         # Stop pproxy bridge if running
         self._stop_pproxy_bridge()
 
-        self._loop = None
-        self._master = None
+        # Context teardown closes every locked target connection.
+        self.addon.close()
+
         self._effective_upstream = None
         logger.info("Transparent proxy stopped")
 
@@ -1061,6 +1372,7 @@ def start_transparent_proxy(
     success_ttl: float = -1,
     failure_ttl: float = 0,
     skip_header: Optional[str] = DEFAULT_SKIP_HEADER,
+    mode: str = MODE_DEFAULT,
 ):
     """Start transparent proxy server with configuration.
 
@@ -1084,6 +1396,9 @@ def start_transparent_proxy(
             (0 = retry every time, -1 = for the rest of the session)
         skip_header: Request header that excludes a request from injection and
             caching; it is stripped before forwarding (None or "" disables)
+        mode: "default" keeps the existing behavior; "pinned" locks the TCP/TLS
+            connection verified by the cloud solver and serves later requests
+            over it before opening a new connection
     """
     proxy = CloudAPITransparentProxy(
         api_key=api_key,
@@ -1102,6 +1417,7 @@ def start_transparent_proxy(
         success_ttl=success_ttl,
         failure_ttl=failure_ttl,
         skip_header=skip_header,
+        mode=mode,
     )
 
     shutdown_event = threading.Event()

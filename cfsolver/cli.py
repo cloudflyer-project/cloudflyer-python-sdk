@@ -269,6 +269,14 @@ def solve_turnstile(
     'that request (default: "X-CFSolver-Skip"; pass "" to disable)',
 )
 @click.option(
+    "--mode",
+    type=click.Choice(["default", "pinned"]),
+    default="default",
+    show_default=True,
+    help="Connection mode: 'default' replays clearance on new connections; "
+    "'pinned' locks the verified TCP/TLS connection and reuses it first",
+)
+@click.option(
     "-T",
     "--timeout",
     type=int,
@@ -292,6 +300,7 @@ def proxy(
     success_ttl,
     failure_ttl,
     skip_header,
+    mode,
     timeout,
 ):
     """Start transparent proxy with Cloudflare challenge detection.
@@ -306,6 +315,7 @@ def proxy(
     Example:
         cfsolver proxy -K your_api_key -P 8080
         cfsolver proxy -K your_api_key -X socks5://127.0.0.1:1080
+        cfsolver proxy --mode pinned
         cfsolver proxy --rule "suffix:.jpg" --rule "host:*.static.example.com"
         cfsolver proxy --success-ttl 600 --failure-ttl 300
         curl -x http://127.0.0.1:8080 https://protected-site.com
@@ -337,6 +347,7 @@ def proxy(
             success_ttl=success_ttl,
             failure_ttl=failure_ttl,
             skip_header=skip_header,
+            mode=mode,
         )
     except KeyboardInterrupt:
         click.echo("\nProxy stopped by user")
