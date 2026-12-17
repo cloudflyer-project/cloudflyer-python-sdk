@@ -391,6 +391,9 @@ class AsyncCloudflareSolver:
             if elapsed < wait:
                 await asyncio.sleep(wait - elapsed)
             while True:
+                current = self._linksocks_config
+                if current is None:
+                    return
                 try:
                     renewed = await self._renew_linksocks()
                 except asyncio.CancelledError:
@@ -408,7 +411,9 @@ class AsyncCloudflareSolver:
                     self._linksocks_connected_at = 0.0
                     return
                 if renewed:
-                    self._linksocks_config.update(renewed)
+                    if self._linksocks_config is not current:
+                        return
+                    current.update(renewed)
                     self._linksocks_connected_at = time.time()
                     logger.info(
                         f"LinkSocks tunnel renewed in place (ttl={renewed.get('ttl')})"

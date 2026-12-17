@@ -352,6 +352,9 @@ class CloudflareSolver:
             if elapsed < wait and stop.wait(wait - elapsed):
                 return
             while True:
+                current = self._linksocks_config
+                if current is None:
+                    return
                 try:
                     renewed = self._renew_linksocks()
                 except Exception as exc:
@@ -367,7 +370,9 @@ class CloudflareSolver:
                     self._linksocks_connected_at = 0.0
                     return
                 if renewed:
-                    self._linksocks_config.update(renewed)
+                    if self._linksocks_config is not current:
+                        return
+                    current.update(renewed)
                     self._linksocks_connected_at = time.time()
                     logger.info(
                         f"LinkSocks tunnel renewed in place (ttl={renewed.get('ttl')})"
