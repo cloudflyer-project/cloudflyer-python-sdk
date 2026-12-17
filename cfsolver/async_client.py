@@ -33,12 +33,18 @@ from typing import Optional, Dict, Any, Tuple, Iterable
 from urllib.parse import urlparse, unquote
 
 from curl_cffi import CurlOpt
-from curl_cffi.requests import AsyncSession, Headers, Response
+from curl_cffi.requests import AsyncSession, Response
 from pywssocks import WSSocksClient
 
 from .detection import is_challenge_response
-from .header_utils import align_client_hints
-from .tls_utils import is_fingerprint_incompatibility_error, sanitize_ja3
+from .tls_utils import (
+    is_fingerprint_configuration_error,
+    is_fingerprint_incompatibility_error,
+    request_body_rewinder,
+    sanitize_ja3,
+)
+from .polling import retry_delay
+from .clearance_cache import ClearanceCache, clearance_cookies
 
 from .exceptions import (
     CFSolverError,
@@ -93,11 +99,6 @@ def _replay_debug_options() -> dict:
             logger.debug("[replay-wire] Could not inspect outgoing headers", exc_info=True)
 
     return {CurlOpt.VERBOSE: 1, CurlOpt.DEBUGFUNCTION: log_outgoing_headers}
-
-
-# Global cache for clearance data (shared across instances)
-_clearance_cache: Dict[str, Dict[str, Any]] = {}
-_clearance_cache_lock = asyncio.Lock()
 
 
 def _parse_proxy(
@@ -167,8 +168,8 @@ class AsyncCloudflareSolver:
         use_polling: Use interval polling instead of long-polling (default: False).
             When False, uses /waitTaskResult for efficient long-polling.
             When True, uses /getTaskResult with configurable intervals.
-        use_cache: Cache clearance data per host to avoid redundant solves (default: True).
-            Cached data includes cookies, user agent, and TLS fingerprints.
+        use_cache: Cache clearance data per host within this client (default: True).
+            Only cf_clearance, its user agent, and TLS fingerprints are retained.
         polling_interval: Interval in seconds between polling attempts when use_polling=True (default: 2.0)
 
     Examples:
@@ -214,14 +215,21 @@ class AsyncCloudflareSolver:
         self._client_ready = asyncio.Event()
         self._client_failed = asyncio.Event()
         self._renew_task: Optional[asyncio.Task] = None
+        # Challenge page handed over by a caller that cannot pass it through
+        # _solve_challenge()'s signature (e.g. a proxy pre-solve call that must
+        # stay compatible with upstream test doubles); consumed once.
+        self._pending_challenge_html: Optional[str] = None
 
         # Session state (lazy initialization)
         self._session: Optional[AsyncSession] = None
         self._ja3: Optional[str] = None
         self._akamai: Optional[str] = None
+        self._closed = False
+        self._clearance_cache = ClearanceCache()
 
         # Concurrency lock for session operations
         self._lock = asyncio.Lock()
+        self._request_lock = asyncio.Lock()
 
         # API client uses api_proxy, no impersonate (not needed for API calls)
         self._api_client = AsyncSession(
@@ -231,6 +239,8 @@ class AsyncCloudflareSolver:
 
     async def _get_session(self) -> AsyncSession:
         """Get or create the HTTP session with current fingerprint settings."""
+        if self._closed:
+            raise RuntimeError("Session is closed")
         if self._session is None:
             if self._ja3 or self._akamai:
                 self._session = AsyncSession(
@@ -277,6 +287,8 @@ class AsyncCloudflareSolver:
         try:
             session = await self._get_session()
         except Exception as e:
+            if not is_fingerprint_configuration_error(e):
+                raise
             logger.info(
                 "Failed to apply TLS fingerprints (%s); falling back to impersonate=%s",
                 str(e),
@@ -437,7 +449,9 @@ class AsyncCloudflareSolver:
                 was built with, so a lapsed token cannot recover without a
                 fresh config.
         """
-        if force:
+        if self._closed:
+            raise RuntimeError("Session is closed")
+        if force or self._linksocks_expired():
             await self._reset_linksocks()
         elif self._client_task and not self._client_task.done():
             return
@@ -445,9 +459,12 @@ class AsyncCloudflareSolver:
         # Clear connection state
         self._client_ready.clear()
         self._client_failed.clear()
+        self._linksocks_config = None
 
         try:
             self._linksocks_config = await self._get_linksocks_config()
+            if self._closed:
+                raise RuntimeError("Session is closed")
 
             # Parse upstream proxy if provided (supports socks5:// and http://)
             upstream_host, upstream_username, upstream_password, upstream_type = (
@@ -463,14 +480,28 @@ class AsyncCloudflareSolver:
                 upstream_password=upstream_password,
                 upstream_proxy_type=upstream_type,
             )
-            self._client_task = await self._client.wait_ready(timeout=timeout)
+            # Own the task before waiting for readiness. wait_ready() creates
+            # it internally and loses the handle if setup is cancelled.
+            self._client_task = asyncio.create_task(self._client.connect())
+            await asyncio.wait_for(self._client.connected.wait(), timeout=timeout)
 
-            # Set ready flag after wait_ready completes
+            # Set ready flag after the tunnel is connected.
             self._client_ready.set()
             self._linksocks_connected_at = time.time()
             logger.info("LinkSocks Provider established")
             self._start_renewal()
-        except Exception as e:
+        except BaseException as e:
+            if self._client_task:
+                self._client_task.cancel()
+                try:
+                    await self._client_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._client_task = None
+            self._client = None
+            self._linksocks_config = None
+            if not isinstance(e, Exception):
+                raise
             logger.error(f"Connection setup failed: {e}")
             self._last_connect_error = str(e)
             self._client_failed.set()
@@ -486,7 +517,8 @@ class AsyncCloudflareSolver:
             True if connected and ready, False otherwise
         """
         return (
-            self._client is not None
+            not self._closed
+            and self._client is not None
             and self._client_task is not None
             and not self._client_task.done()
             and self._client_ready.is_set()
@@ -539,7 +571,7 @@ class AsyncCloudflareSolver:
             True if connection successful, False otherwise
         """
         try:
-            await self._connect(timeout=timeout, force=self._linksocks_expired())
+            await self._connect(timeout=timeout)
             return self.is_connected()
         except Exception as e:
             logger.error(f"Failed to ensure connection: {e}")
@@ -548,11 +580,10 @@ class AsyncCloudflareSolver:
     def _detect_challenge(self, resp: Response) -> bool:
         return is_challenge_response(resp, overrides=self.challenge_markers)
 
-    def _get_cache_key(self, url: str) -> str:
-        """Generate cache key from URL host and proxy."""
+    def _get_cache_key(self, url: str) -> tuple:
+        """Bind clearance to its host, egress and client configuration."""
         host = urlparse(url).hostname or ""
-        proxy_key = self.user_proxy or "direct"
-        return f"{host}|{proxy_key}"
+        return (host, self.user_proxy, self.impersonate, self.api_base, self.api_key)
 
     async def _load_from_cache(self, url: str) -> bool:
         """Load clearance data from cache if available. Returns True if loaded."""
@@ -560,29 +591,21 @@ class AsyncCloudflareSolver:
             return False
 
         cache_key = self._get_cache_key(url)
-        async with _clearance_cache_lock:
-            cached = _clearance_cache.get(cache_key)
-            if not cached or not cached.get("cookies"):
-                return False
+        cached = self._clearance_cache.get(cache_key)
+        if not cached or not cached.get("cookies"):
+            return False
 
-            logger.debug(f"Loading clearance from cache for {cache_key}")
+        ja3 = sanitize_ja3(cached.get("ja3"))
+        akamai = cached.get("akamai")
+        await self._reset_session(ja3=ja3, akamai=akamai)
 
-            # Apply cached TLS fingerprints
-            ja3 = sanitize_ja3(cached.get("ja3"))
-            akamai = cached.get("akamai")
-            if ja3 or akamai:
-                await self._reset_session(ja3=ja3, akamai=akamai)
-
-            # Apply cached cookies and user agent
-            session = await self._get_session()
-            domain = urlparse(url).hostname
-            for k, v in cached.get("cookies", {}).items():
-                session.cookies.set(k, v, domain=domain)
-
-            if cached.get("user_agent"):
-                session.headers["User-Agent"] = cached["user_agent"]
-
-            return True
+        session = await self._get_session()
+        domain = urlparse(url).hostname
+        for k, v in cached["cookies"].items():
+            session.cookies.set(k, v, domain=domain)
+        if cached.get("user_agent"):
+            session.headers["User-Agent"] = cached["user_agent"]
+        return True
 
     async def _save_to_cache(
         self,
@@ -597,19 +620,20 @@ class AsyncCloudflareSolver:
             return
 
         cache_key = self._get_cache_key(url)
+        cookies = clearance_cookies(cookies)
         if not cookies:
             # A solve without cookies carries no clearance; caching it would
             # make later requests believe they were already cleared.
-            logger.debug(f"Skipped caching empty clearance for {cache_key}")
             return
-        async with _clearance_cache_lock:
-            _clearance_cache[cache_key] = {
+        self._clearance_cache.set(
+            cache_key,
+            {
                 "cookies": cookies,
                 "user_agent": user_agent,
                 "ja3": ja3,
                 "akamai": akamai,
-            }
-            logger.debug(f"Saved clearance to cache for {cache_key}")
+            },
+        )
 
     @staticmethod
     async def clear_cache(host: Optional[str] = None):
@@ -618,23 +642,18 @@ class AsyncCloudflareSolver:
         Args:
             host: If provided, only clear cache for this host. Otherwise clear all.
         """
-        async with _clearance_cache_lock:
-            if host:
-                keys_to_remove = [
-                    k for k in _clearance_cache if k.startswith(f"{host}|")
-                ]
-                for k in keys_to_remove:
-                    del _clearance_cache[k]
-            else:
-                _clearance_cache.clear()
+        ClearanceCache.clear_all(host)
 
     async def _solve_challenge(
         self, url: str, html: Optional[str] = None, use_cache: Optional[bool] = None
     ):
         _use_cache = self.use_cache if use_cache is None else use_cache
         async with self._lock:
+            if html is None:
+                html = self._pending_challenge_html
+            self._pending_challenge_html = None
             # Lazy connect: only connect to linksocks when actually solving a challenge
-            await self._connect(force=self._linksocks_expired())
+            await self._connect()
 
             if not self._linksocks_config:
                 error_detail = getattr(self, "_last_connect_error", "connection failed")
@@ -688,7 +707,7 @@ class AsyncCloudflareSolver:
                     "Challenge solve failed: invalid response from server"
                 )
 
-            cookies = solution.get("cookies", {})
+            cookies = clearance_cookies(solution.get("cookies", {}))
             user_agent = solution.get("userAgent")
             headers = solution.get("headers")
             if not user_agent and isinstance(headers, dict):
@@ -761,41 +780,63 @@ class AsyncCloudflareSolver:
             CFSolverChallengeError: If task fails
             CFSolverTimeoutError: If timeout is reached
         """
-        start = time.time()
+        deadline = time.monotonic() + timeout
+        failures = 0
 
-        while time.time() - start < timeout:
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             # Choose endpoint based on polling strategy
             if self.use_polling:
                 endpoint = f"{self.api_base}/api/getTaskResult"
-                request_timeout = 30
+                request_timeout = min(remaining, 30)
             else:
                 endpoint = f"{self.api_base}/api/waitTaskResult"
-                # Long-polling needs longer timeout (remaining time + buffer)
-                request_timeout = min(timeout - (time.time() - start) + 10, 310)
+                request_timeout = min(remaining, 310)
 
-            res = await self._api_client.post(
-                endpoint,
-                json={"apiKey": self.api_key, "taskId": task_id},
-                timeout=request_timeout,
-            )
+            try:
+                res = await asyncio.wait_for(
+                    self._api_client.post(
+                        endpoint,
+                        json={"apiKey": self.api_key, "taskId": task_id},
+                        timeout=request_timeout,
+                    ),
+                    timeout=remaining,
+                )
+            except Exception as e:
+                if isinstance(e, asyncio.TimeoutError) or time.monotonic() >= deadline:
+                    raise CFSolverTimeoutError("Task timed out") from e
+                raise
+
+            if time.monotonic() >= deadline:
+                break
 
             if res.status_code != 200:
-                if self.use_polling:
-                    await asyncio.sleep(self.polling_interval)
+                if res.status_code == 429 or 500 <= res.status_code < 600:
+                    failures += 1
+                    await asyncio.sleep(
+                        min(
+                            retry_delay(res, failures),
+                            max(0, deadline - time.monotonic()),
+                        )
+                    )
+                else:
+                    _raise_for_status(res)
+                    raise CFSolverAPIError(
+                        f"Unexpected API status: HTTP {res.status_code}"
+                    )
                 continue
 
+            failures = 0
             result = res.json()
             status = result.get("status")
 
             # Still processing - wait and retry
-            if status == "processing":
-                if self.use_polling:
-                    await asyncio.sleep(self.polling_interval)
+            if status in ("processing", "timeout"):
+                delay = max(0.1, self.polling_interval) if self.use_polling else 0.1
+                await asyncio.sleep(min(delay, max(0, deadline - time.monotonic())))
                 continue
-
-            # Check for timeout status from waitTaskResult
-            if status == "timeout":
-                continue  # Retry the long-poll
 
             # Determine success
             success_field = result.get("success")
@@ -903,69 +944,6 @@ class AsyncCloudflareSolver:
         logger.info("Turnstile solved successfully")
         return token
 
-    async def _request_with_forwarded_cookies(self, session, method, url, kwargs):
-        headers = Headers(kwargs.get("headers"))
-        cookie_header = headers.pop("Cookie", None)
-        if cookie_header is None:
-            return await session.request(method, url, **kwargs)
-
-        request_kwargs = {**kwargs, "headers": headers}
-        cookie_names = {
-            part.partition("=")[0].strip() for part in cookie_header.split(";")
-        }
-        options = {
-            "verify": False,
-            "proxy": self.user_proxy,
-            "curl_options": {**_replay_debug_options(), CurlOpt.COOKIE: cookie_header},
-        }
-        if self._ja3 or self._akamai:
-            options.update(ja3=self._ja3, akamai=self._akamai)
-        else:
-            options["impersonate"] = self.impersonate
-
-        # CURLOPT_COOKIE is session-wide, so isolate it from concurrent requests.
-        async with AsyncSession(**options) as forwarded:
-            forwarded.headers.update(session.headers)
-            initial_cookies = {}
-            for cookie in session.cookies.jar:
-                if cookie.name not in cookie_names:
-                    forwarded.cookies.jar.set_cookie(cookie)
-                    initial_cookies[(cookie.domain, cookie.path, cookie.name)] = (
-                        cookie.value,
-                        cookie.expires,
-                        cookie.secure,
-                    )
-            response = await forwarded.request(method, url, **request_kwargs)
-            for cookie in forwarded.cookies.jar:
-                key = (cookie.domain, cookie.path, cookie.name)
-                if initial_cookies.get(key) != (
-                    cookie.value, cookie.expires, cookie.secure
-                ):
-                    session.cookies.jar.set_cookie(cookie)
-            return response
-
-    @staticmethod
-    def _forwarded_headers_after_solve(kwargs, session, url):
-        headers = Headers(kwargs.get("headers"))
-        cookie_header = headers.get("Cookie", "")
-        domain = urlparse(url).hostname
-        clearance = (
-            session.cookies.get("cf_clearance", domain=domain, path="/")
-            if domain else None
-        )
-        if clearance:
-            remaining = [
-                part.strip() for part in cookie_header.split(";")
-                if part.strip() and part.partition("=")[0].strip() != "cf_clearance"
-            ]
-            remaining.append(f"cf_clearance={clearance}")
-            headers["Cookie"] = "; ".join(remaining)
-        user_agent = session.headers.get("User-Agent")
-        if user_agent:
-            headers["User-Agent"] = user_agent
-            align_client_hints(headers, user_agent)
-        return {**kwargs, "headers": headers}
-
     async def request(
         self,
         method: str,
@@ -975,7 +953,33 @@ class AsyncCloudflareSolver:
         on_challenge: Optional[bool] = None,
         use_cache: Optional[bool] = None,
         challenge_html: Optional[str] = None,
-        _preserve_cookie_header: bool = False,
+        **kwargs,
+    ) -> Response:
+        """Send a request with stable session state throughout solving and sending.
+
+        A solver owns one mutable TLS/UA/cookie context. Concurrent callers on
+        the same instance are serialized; independent instances run in parallel.
+        """
+        async with self._request_lock:
+            return await self._request(
+                method,
+                url,
+                solve=solve,
+                on_challenge=on_challenge,
+                use_cache=use_cache,
+                challenge_html=challenge_html,
+                **kwargs,
+            )
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        solve: Optional[bool] = None,
+        on_challenge: Optional[bool] = None,
+        use_cache: Optional[bool] = None,
+        challenge_html: Optional[str] = None,
         **kwargs,
     ) -> Response:
         """
@@ -1007,15 +1011,26 @@ class AsyncCloudflareSolver:
 
         async def _request_with_fallback() -> Response:
             nonlocal session
+            rewind_body = request_body_rewinder(kwargs.get("data"))
             try:
-                if _preserve_cookie_header:
-                    return await self._request_with_forwarded_cookies(
-                        session, method, url, kwargs
-                    )
                 return await session.request(method, url, **kwargs)
             except Exception as e:
-                if not (self._ja3 or self._akamai):
+                fingerprints = (
+                    self._ja3
+                    or self._akamai
+                    or kwargs.get("ja3")
+                    or kwargs.get("akamai")
+                )
+                if (
+                    not fingerprints
+                    or not is_fingerprint_configuration_error(e)
+                    or rewind_body is None
+                ):
                     raise
+                try:
+                    rewind_body()
+                except (OSError, ValueError):
+                    raise e
 
                 logger.info(
                     "Request failed with TLS fingerprints (%s); retrying with impersonate=%s",
@@ -1024,11 +1039,12 @@ class AsyncCloudflareSolver:
                 )
                 await self._reset_session(ja3=None, akamai=None)
                 session = await self._get_session()
-                if _preserve_cookie_header:
-                    return await self._request_with_forwarded_cookies(
-                        session, method, url, kwargs
-                    )
-                return await session.request(method, url, **kwargs)
+                fallback_kwargs = {
+                    key: value
+                    for key, value in kwargs.items()
+                    if key not in ("ja3", "akamai")
+                }
+                return await session.request(method, url, **fallback_kwargs)
 
         if not _solve:
             return await _request_with_fallback()
@@ -1037,11 +1053,9 @@ class AsyncCloudflareSolver:
             # Always pre-solve
             try:
                 await self._solve_challenge(
-                    url, challenge_html, use_cache=_use_cache
+                    url, html=challenge_html, use_cache=_use_cache
                 )
                 session = await self._get_session()
-                if _preserve_cookie_header:
-                    kwargs = self._forwarded_headers_after_solve(kwargs, session, url)
             except Exception as e:
                 logger.warning(f"Pre-solve failed: {e}")
 
@@ -1051,8 +1065,6 @@ class AsyncCloudflareSolver:
             logger.info("Cloudflare challenge detected")
             await self._solve_challenge(url, resp.text, use_cache=_use_cache)
             session = await self._get_session()
-            if _preserve_cookie_header:
-                kwargs = self._forwarded_headers_after_solve(kwargs, session, url)
             resp = await _request_with_fallback()
 
         return resp
@@ -1186,28 +1198,38 @@ class AsyncCloudflareSolver:
         )
 
     async def aclose(self):
+        if self._closed:
+            return
+        self._closed = True
         await self._stop_renewal()
-        if self._session:
+        try:
+            if self._session:
+                try:
+                    await self._session.close()
+                except Exception as e:
+                    if is_fingerprint_incompatibility_error(e):
+                        logger.info("Ignoring aclose() error: %s", str(e))
+                    else:
+                        raise
+                finally:
+                    self._session = None
+        finally:
             try:
-                await self._session.close()
-            except Exception as e:
-                if is_fingerprint_incompatibility_error(e):
-                    logger.info("Ignoring aclose() error: %s", str(e))
-                else:
-                    raise
+                await self._api_client.close()
             finally:
-                self._session = None
-        await self._api_client.close()
-
-        if self._client_task and not self._client_task.done():
-            self._client_task.cancel()
-            try:
-                await self._client_task
-            except asyncio.CancelledError:
-                pass
-
-        self._client = None
-        self._client_task = None
+                if self._client_task:
+                    self._client_task.cancel()
+                    try:
+                        await self._client_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as e:
+                        logger.info("LinkSocks client stopped with error: %s", e)
+                self._client = None
+                self._client_task = None
+                self._linksocks_config = None
+                self._client_ready.clear()
+                self._clearance_cache.clear()
         logger.info("Async session closed")
 
     async def __aenter__(self):

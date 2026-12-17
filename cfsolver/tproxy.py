@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 import signal
+from collections import OrderedDict
 from typing import Optional, Dict, Any, Tuple, MutableMapping
 from urllib.parse import urlparse
 
@@ -21,6 +22,7 @@ from mitmproxy.tools.dump import DumpMaster
 from curl_cffi.requests import Headers
 
 from .async_client import AsyncCloudflareSolver
+from .cookie_utils import find_cookie_value as _find_cookie_value
 from .detection import Detection, detect as detect_challenge
 from .exceptions import CFSolverProxyError
 from .header_utils import align_client_hints
@@ -73,38 +75,12 @@ def _is_connect_error_page(response: http.Response) -> bool:
         return False
 
 
-def _find_cookie_value(cookies, name: str, url: str) -> Optional[str]:
-    """Read a cookie for the URL's host without domain ambiguity.
+class _SolveFlight:
+    """One in-flight solve; its result outlives cache-disabled/expired entries."""
 
-    Same-named cookies can live on unrelated domains with different values,
-    which makes an unqualified read raise CookieConflict. Prefer an exact
-    host match, then a parent-domain match, and only fall back to a lone
-    candidate when nothing matches the host.
-    """
-    host = (urlparse(url).hostname or "").lower()
-    jar = getattr(cookies, "jar", cookies)
-
-    exact = None
-    parent = None
-    others = []
-    for cookie in jar:
-        if cookie.name != name or not cookie.value:
-            continue
-        domain = (cookie.domain or "").lstrip(".").lower()
-        if domain and host and domain == host:
-            exact = exact or cookie.value
-        elif domain and host and host.endswith("." + domain):
-            parent = parent or cookie.value
-        else:
-            others.append(cookie.value)
-
-    if exact:
-        return exact
-    if parent:
-        return parent
-    if len(others) == 1:
-        return others[0]
-    return None
+    def __init__(self):
+        self.done = asyncio.Event()
+        self.clearance: Optional[Tuple[str, str, Optional[str], Optional[str]]] = None
 
 
 # Header used to exclude a single request from cf_clearance injection and
@@ -215,6 +191,8 @@ class CloudAPIProxyAddon:
 
     # Flow metadata key marking a request that carries the skip header
     _SKIP_CACHE_META = "cfsolver_skip_cache"
+    _MAX_CACHE_HOSTS = 1024
+    _MAX_USER_AGENTS_PER_HOST = 16
 
     def __init__(
         self,
@@ -262,48 +240,53 @@ class CloudAPIProxyAddon:
             else None
         )
 
-        # Host-level locks for serializing challenge solving
-        self.host_locks: Dict[str, asyncio.Event] = {}
+        # Coordination results are independent of the persistent clearance store.
+        self.host_locks: Dict[str, _SolveFlight] = {}
         self.host_lock = asyncio.Lock()
 
         # Store cf_clearance cookies keyed by host and User-Agent
         # Structure: {host: {user_agent: (cf_clearance, stored_at)}}
-        self.cf_clearance_store: Dict[str, Dict[str, Tuple[str, float]]] = {}
+        self.cf_clearance_store: (
+            "OrderedDict[str, OrderedDict[str, Tuple[str, float]]]"
+        ) = OrderedDict()
         # Failed-solve cooldown: {host: monotonic deadline}
-        self.solve_failures: Dict[str, float] = {}
+        self.solve_failures: "OrderedDict[str, float]" = OrderedDict()
         self._store_lock = threading.Lock()
 
-        # Lazy async solver (created on first use inside async response handler)
-        self._solver: Optional[AsyncCloudflareSolver] = None
-
-    def _get_or_create_solver(self) -> AsyncCloudflareSolver:
-        if self._solver is None:
-            self._solver = AsyncCloudflareSolver(
-                api_key=self.api_key,
-                api_base=self.api_base,
-                proxy=self.user_proxy,
-                api_proxy=self.api_proxy,
-                impersonate=self.impersonate,
-                solve=True,
-                on_challenge=True,
-                use_cache=not self.no_cache,
-                polling_interval=self.polling_interval,
-            )
-        return self._solver
+    def _create_solver(self) -> AsyncCloudflareSolver:
+        # A solver owns mutable TLS, UA, cookies and a tunnel. Never share it
+        # between flows; only the proxy's explicit clearance policy is shared.
+        return AsyncCloudflareSolver(
+            api_key=self.api_key,
+            api_base=self.api_base,
+            proxy=self.user_proxy,
+            api_proxy=self.api_proxy,
+            impersonate=self.impersonate,
+            solve=True,
+            on_challenge=True,
+            use_cache=False,
+            polling_interval=self.polling_interval,
+        )
 
     @staticmethod
     def _remove_hop_by_hop_headers(headers: MutableMapping[str, str]) -> None:
-        for h in [
-            "Host",
-            "Connection",
-            "Proxy-Connection",
-            "Keep-Alive",
-            "Transfer-Encoding",
-            "TE",
-            "Trailer",
-            "Upgrade",
-        ]:
-            headers.pop(h, None)
+        excluded = {
+            "connection",
+            "proxy-connection",
+            "keep-alive",
+            "transfer-encoding",
+            "te",
+            "trailer",
+            "upgrade",
+            "proxy-authorization",
+            "proxy-authenticate",
+        }
+        for name, value in headers.items():
+            if name.lower() == "connection":
+                excluded.update(token.strip().lower() for token in value.split(","))
+        for name in list(headers):
+            if name.lower() in excluded:
+                del headers[name]
 
     async def _fetch_via_solver(
         self,
@@ -311,25 +294,43 @@ class CloudAPIProxyAddon:
         url: str,
         *,
         solve: bool,
+        solver: AsyncCloudflareSolver,
         user_agent: Optional[str] = None,
         cf_clearance: Optional[str] = None,
         challenge_html: Optional[str] = None,
     ) -> Optional[http.Response]:
         """Fetch URL using AsyncCloudflareSolver and return mitmproxy Response."""
         try:
-            solver = self._get_or_create_solver()
+            if solve:
+                # The upstream flow already confirmed a challenge. Solve before
+                # sending the body again, rather than probing with another POST.
+                solver._pending_challenge_html = challenge_html
+                await solver._solve_challenge(url, use_cache=False)
+                user_agent, cf_clearance = (
+                    await self._try_extract_clearance_from_solver(url, solver)
+                )
 
             headers = Headers(dict(flow.request.headers))
             cookie_headers = flow.request.headers.get_all("Cookie")
             if cookie_headers:
                 headers["Cookie"] = "; ".join(cookie_headers)
+            if self.skip_header:
+                for name in list(headers):
+                    if name.lower() == self.skip_header.lower():
+                        headers.pop(name, None)
             if user_agent:
+                headers = {
+                    k: v for k, v in headers.items() if k.lower() != "user-agent"
+                }
                 headers["User-Agent"] = user_agent
                 align_client_hints(headers, user_agent)
 
             if cf_clearance:
                 # Ensure cf_clearance is present for this fetch
-                cookie_val = headers.get("Cookie", "")
+                cookie_val = next(
+                    (v for k, v in headers.items() if k.lower() == "cookie"), ""
+                )
+                headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
                 cookie_parts = [
                     p.strip()
                     for p in cookie_val.split(";")
@@ -338,20 +339,41 @@ class CloudAPIProxyAddon:
                 cookie_parts.append(f"cf_clearance={cf_clearance}")
                 headers["Cookie"] = "; ".join(cookie_parts)
 
+            # curl's cookie engine ignores a custom Cookie header, so the
+            # forwarded cookies reach the wire by loading them into the
+            # request-owned solver's jar; the rebuilt header above stays for
+            # callers that inspect the request kwargs.
+            forwarded_cookie = next(
+                (v for k, v in headers.items() if k.lower() == "cookie"), ""
+            )
+            forwarded_host = urlparse(url).hostname or ""
+            if forwarded_cookie and forwarded_host:
+                try:
+                    session = await solver._get_session()
+                    for part in forwarded_cookie.split(";"):
+                        name, sep, value = part.strip().partition("=")
+                        if not sep or not name.strip():
+                            continue
+                        session.cookies.set(
+                            name.strip(), value.strip(), domain=forwarded_host, path="/"
+                        )
+                except Exception as exc:
+                    logger.debug(
+                        f"Failed to forward cookies into the solver session jar: {exc}"
+                    )
+
             self._remove_hop_by_hop_headers(headers)
+            headers = {k: v for k, v in headers.items() if k.lower() != "host"}
 
             resp = await solver.request(
                 flow.request.method,
                 url,
                 headers=headers,
-                data=flow.request.content or None,
+                data=flow.request.raw_content or None,
                 allow_redirects=False,
-                solve=solve,
-                on_challenge=not solve,
-                challenge_html=challenge_html,
-                # Only the proxy cache validates the response before storing clearance.
+                solve=False,
+                on_challenge=True,
                 use_cache=False,
-                _preserve_cookie_header=True,
             )
 
             if _debug_replay_enabled():
@@ -368,21 +390,34 @@ class CloudAPIProxyAddon:
                 except Exception as exc:  # diagnostics must never break the solve
                     logger.debug(f"[replay] debug logging failed: {exc}")
 
-            return http.Response.make(
-                resp.status_code, resp.content, resp.headers.raw
+            items = (
+                resp.headers.multi_items()
+                if hasattr(resp.headers, "multi_items")
+                else resp.headers.items()
             )
+            response_headers = http.Headers(
+                (
+                    name.encode("utf-8", "surrogateescape"),
+                    value.encode("utf-8", "surrogateescape"),
+                )
+                for name, value in items
+            )
+            self._remove_hop_by_hop_headers(response_headers)
+            if flow.request.method == "HEAD" or resp.status_code in (204, 304):
+                # These headers describe the representation, not the empty wire body.
+                response = http.Response.make(resp.status_code)
+                response.headers = response_headers
+                response.raw_content = b""
+                return response
+            return http.Response.make(resp.status_code, resp.content, response_headers)
         except Exception as e:
             logger.error(f"Failed to fetch {url} via solver: {e}")
             return None
 
     async def _try_extract_clearance_from_solver(
-        self, url: str
+        self, url: str, solver: AsyncCloudflareSolver
     ) -> Tuple[Optional[str], Optional[str]]:
         """Best-effort extract (user_agent, cf_clearance) from solver session state."""
-        solver = self._solver
-        if solver is None:
-            return None, None
-
         user_agent: Optional[str] = None
         cf_clearance: Optional[str] = None
 
@@ -401,6 +436,81 @@ class CloudAPIProxyAddon:
             return None, None
 
         return user_agent, cf_clearance
+
+    async def _resolve_flow(
+        self, flow, url, *, solve, clearance=None, challenge_html=None
+    ):
+        """Fetch in a request-owned solver and return a shareable clearance snapshot.
+
+        A solve may need more than one round when the transparent relay flakes
+        (transport-dead replay, a first fetch that still sees the challenge):
+        up to ``_SOLVE_MAX_ROUNDS`` rounds run on the same solver, feeding the
+        last known challenge page forward, before the host is given up on.
+        """
+        async with self._create_solver() as solver:
+            kwargs = {}
+            if clearance:
+                user_agent, cf_clearance, ja3, akamai = clearance
+                await solver._reset_session(ja3=ja3, akamai=akamai)
+                kwargs = {"user_agent": user_agent, "cf_clearance": cf_clearance}
+            rounds = _SOLVE_MAX_ROUNDS if solve else 1
+            idempotent = str(getattr(flow.request, "method", "") or "").upper() in (
+                "GET",
+                "HEAD",
+                "OPTIONS",
+                "TRACE",
+                "DELETE",
+            )
+            result = None
+            for round_no in range(1, rounds + 1):
+                try:
+                    result = await asyncio.wait_for(
+                        self._fetch_via_solver(
+                            flow,
+                            url,
+                            solve=solve,
+                            solver=solver,
+                            challenge_html=challenge_html,
+                            **kwargs,
+                        ),
+                        timeout=float(self.timeout),
+                    )
+                except asyncio.TimeoutError:
+                    result = None
+                cleared = result is not None and _is_cleared_response(result)
+                if solve:
+                    status = (
+                        getattr(result, "status_code", None)
+                        if result is not None
+                        else None
+                    )
+                    logger.info(
+                        f"[Solve round {round_no}/{rounds}] {urlparse(url).hostname}: "
+                        f"HTTP {status} cleared={cleared}"
+                    )
+                if cleared or round_no >= rounds:
+                    break
+                if result is None and not idempotent:
+                    # The call may already have been sent; never replay a
+                    # non-idempotent request after a transport failure.
+                    break
+                # A round can die at the transport level (target edges
+                # occasionally drop the TLS connect; solver replays then fail
+                # with `curl (35) TLS connect error`), leaving result None.
+                # Spend another round instead of giving up on the missing body.
+                if result is not None:
+                    try:
+                        challenge_html = (
+                            result.get_text(strict=False) or challenge_html
+                        )
+                    except Exception:
+                        pass
+            snapshot = None
+            if result and _is_cleared_response(result):
+                ua, cf = await self._try_extract_clearance_from_solver(url, solver)
+                if ua and cf:
+                    snapshot = (ua, cf, solver._ja3, solver._akamai)
+            return result, snapshot
 
     @staticmethod
     def inject_cookie(flow: http.HTTPFlow, cookie_name: str, cookie_value: str) -> None:
@@ -566,8 +676,8 @@ class CloudAPIProxyAddon:
             )
             for attempt in range(_CONNECT_RETRY_ROUNDS):
                 await asyncio.sleep(0.4 * (attempt + 1))
-                retry = await self._fetch_via_solver(
-                    flow, flow.request.pretty_url, solve=True
+                retry, _ = await self._resolve_flow(
+                    flow, flow.request.pretty_url, solve=False
                 )
                 if retry is not None and not _is_connect_error_page(retry):
                     flow.response = retry
@@ -587,53 +697,38 @@ class CloudAPIProxyAddon:
             else None
         )
         if detection:
-            host = flow.request.host
+            host = flow.request.host.lower()
             skip_cache = bool(flow.metadata.get(self._SKIP_CACHE_META, False))
-            is_solver = False
+            flight = None
+            is_solver = True
 
             # A host whose solve failed recently is passed through untouched
             if self.is_solve_blocked(host):
                 logger.debug(f"[Failure hold] Not solving {flow.request.pretty_url}")
                 return
 
-            # In no_cache mode, every request solves independently (no host-level serialization)
-            if self.no_cache:
-                is_solver = True
-            else:
+            # Skip requests must not consume another flow's injected clearance.
+            # They solve independently, just like no_cache requests.
+            if not self.no_cache and not skip_cache:
                 async with self.host_lock:
-                    if host not in self.host_locks:
-                        self.host_locks[host] = asyncio.Event()
-                        is_solver = True
+                    flight = self.host_locks.get(host)
+                    if flight is None:
+                        flight = self.host_locks[host] = _SolveFlight()
+                    else:
+                        is_solver = False
 
             url = flow.request.pretty_url
             try:
                 if not is_solver:
-                    event = self.host_locks.get(host)
-                    if event:
-                        try:
-                            await asyncio.wait_for(
-                                event.wait(), timeout=float(self.timeout)
-                            )
-                        except asyncio.TimeoutError:
-                            return
-
-                    # After waiting, get stored cf_clearance and re-fetch
-                    if not skip_cache:
-                        stored = self.get_cf_clearance_for_host(host)
-                        if stored:
-                            stored_ua, stored_cf = stored
-                            refetch_result = await self._fetch_via_solver(
-                                flow,
-                                url,
-                                solve=False,
-                                user_agent=stored_ua,
-                                cf_clearance=stored_cf,
-                            )
-                            if refetch_result:
-                                flow.response = refetch_result
-                                logger.debug(
-                                    f"Waiter re-fetched {url} with stored cf_clearance"
-                                )
+                    await asyncio.wait_for(
+                        flight.done.wait(), timeout=float(self.timeout)
+                    )
+                    if flight.clearance:
+                        refetch_result, _ = await self._resolve_flow(
+                            flow, url, solve=False, clearance=flight.clearance
+                        )
+                        if refetch_result:
+                            flow.response = refetch_result
                     return
 
                 # This is the solver thread
@@ -641,50 +736,12 @@ class CloudAPIProxyAddon:
                     f"Detected Cloudflare challenge for {url}, solving via cloud API..."
                 )
 
-                solved_response = await self._fetch_via_solver(
+                solved_response, clearance = await self._resolve_flow(
                     flow,
                     url,
                     solve=True,
                     challenge_html=flow.response.get_text(strict=False),
                 )
-                last_challenge_html = flow.response.get_text(strict=False) or None
-                round_no = 1
-                while True:
-                    cleared = solved_response is not None and _is_cleared_response(
-                        solved_response
-                    )
-                    status = (
-                        getattr(solved_response, "status_code", None)
-                        if solved_response is not None
-                        else None
-                    )
-                    logger.info(
-                        f"[Solve round {round_no}/{_SOLVE_MAX_ROUNDS}] {host}: "
-                        f"HTTP {status} cleared={cleared}"
-                    )
-                    if cleared or round_no >= _SOLVE_MAX_ROUNDS:
-                        break
-                    round_no += 1
-                    # A round can die at the transport level (target edges
-                    # occasionally drop the TLS connect; solver replays then
-                    # fail with `curl (35) TLS connect error`), leaving
-                    # solved_response None. Spend another round instead of
-                    # crashing on the missing body, and keep feeding the last
-                    # known challenge page to the solver.
-                    if solved_response is not None:
-                        try:
-                            last_challenge_html = (
-                                solved_response.get_text(strict=False)
-                                or last_challenge_html
-                            )
-                        except Exception:
-                            pass
-                    solved_response = await self._fetch_via_solver(
-                        flow,
-                        url,
-                        solve=True,
-                        challenge_html=last_challenge_html,
-                    )
                 if not solved_response:
                     logger.error(
                         "Challenge solve failed: solver fetch returned no response"
@@ -694,6 +751,9 @@ class CloudAPIProxyAddon:
                     return
 
                 flow.response = solved_response
+
+                if flight and _is_cleared_response(solved_response):
+                    flight.clearance = clearance
 
                 # Persist cf_clearance for future first-send usage when available.
                 # An unusable solve (error status or a page that is still a
@@ -710,15 +770,13 @@ class CloudAPIProxyAddon:
                     )
                     self.record_solve_failure(host)
                     return
-                ua, cf = await self._try_extract_clearance_from_solver(url)
-                if ua and cf:
+                if clearance:
+                    ua, cf, _, _ = clearance
                     self.set_cf_clearance(host, ua, cf)
                     self.clear_solve_failure(host)
                     logger.info(f"[Cache STORE] Stored cf_clearance for {host}")
                 else:
-                    logger.warning(
-                        f"[Cache SKIP] user_agent={bool(ua)}, cf_clearance={bool(cf)}"
-                    )
+                    logger.warning(f"[Cache SKIP] No usable clearance for {host}")
                 return
 
             except Exception as e:
@@ -726,13 +784,11 @@ class CloudAPIProxyAddon:
                 if is_solver and not skip_cache:
                     self.record_solve_failure(host)
             finally:
-                # Only release lock if we acquired one (i.e., not in no_cache mode)
-                # Ensure lock is always released even if exceptions occur before try block
-                if not self.no_cache and is_solver:
-                    async with self.host_lock:
-                        if host in self.host_locks:
-                            self.host_locks[host].set()
-                            del self.host_locks[host]
+                # No await here: cancellation must still release every waiter.
+                if flight and is_solver:
+                    flight.done.set()
+                    if self.host_locks.get(host) is flight:
+                        del self.host_locks[host]
 
     # --- cf_clearance store helpers ---
     def set_cf_clearance(self, host: str, user_agent: str, cf_clearance: str) -> None:
@@ -745,9 +801,15 @@ class CloudAPIProxyAddon:
         with self._store_lock:
             inner = self.cf_clearance_store.get(key_host)
             if inner is None:
-                inner = {}
+                inner = OrderedDict()
                 self.cf_clearance_store[key_host] = inner
             inner[user_agent] = (cf_clearance, time.monotonic())
+            inner.move_to_end(user_agent)
+            self.cf_clearance_store.move_to_end(key_host)
+            while len(inner) > self._MAX_USER_AGENTS_PER_HOST:
+                inner.popitem(last=False)
+            while len(self.cf_clearance_store) > self._MAX_CACHE_HOSTS:
+                self.cf_clearance_store.popitem(last=False)
 
     def _clearance_expired(self, stored_at: float) -> bool:
         if self.success_ttl < 0:
@@ -772,6 +834,8 @@ class CloudAPIProxyAddon:
                 if not inner:
                     self.cf_clearance_store.pop(key_host, None)
                 return None
+            inner.move_to_end(user_agent)
+            self.cf_clearance_store.move_to_end(key_host)
             return cf_clearance
 
     def get_cf_clearance_for_host(self, host: str) -> Optional[tuple]:
@@ -795,6 +859,9 @@ class CloudAPIProxyAddon:
                 inner.pop(ua, None)
             if not inner:
                 self.cf_clearance_store.pop(key_host, None)
+            elif found:
+                inner.move_to_end(found[0])
+                self.cf_clearance_store.move_to_end(key_host)
             return found
 
     # --- failed-solve cooldown helpers ---
@@ -808,7 +875,11 @@ class CloudAPIProxyAddon:
             else time.monotonic() + self.failure_ttl
         )
         with self._store_lock:
-            self.solve_failures[host.lower()] = deadline
+            key_host = host.lower()
+            self.solve_failures[key_host] = deadline
+            self.solve_failures.move_to_end(key_host)
+            while len(self.solve_failures) > self._MAX_CACHE_HOSTS:
+                self.solve_failures.popitem(last=False)
         if self.failure_ttl < 0:
             logger.warning(f"[Solve FAIL] {host}: not solving again this session")
         else:
@@ -828,6 +899,7 @@ class CloudAPIProxyAddon:
             if time.monotonic() >= deadline:
                 self.solve_failures.pop(key_host, None)
                 return False
+            self.solve_failures.move_to_end(key_host)
             return True
 
     def clear_solve_failure(self, host: str) -> None:

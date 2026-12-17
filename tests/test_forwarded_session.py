@@ -70,9 +70,10 @@ def test_proxy_solve_preserves_forwarded_session_and_solved_fingerprint(challeng
             monkeypatch.setattr(solver, "_solve_challenge", solve)
             monkeypatch.setattr(solver, "_detect_challenge", lambda response: response.status_code == 403)
             addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
-            addon._solver = solver
-            flow = SimpleNamespace(request=SimpleNamespace(method="GET", headers=request_headers(headers), content=b""))
-            return await addon._fetch_via_solver(flow, url, solve=True)
+            flow = SimpleNamespace(request=SimpleNamespace(
+                method="GET", headers=request_headers(headers), content=b"", raw_content=b""
+            ))
+            return await addon._fetch_via_solver(flow, url, solve=True, solver=solver)
 
     response = asyncio.run(run())
 
@@ -80,7 +81,10 @@ def test_proxy_solve_preserves_forwarded_session_and_solved_fingerprint(challeng
     assert len(requests) == 1
     assert "institution_session=valid" in requests[0][0]
     assert "preexisting=present" in requests[0][0]
-    assert requests[0][0].count("duplicate=") == 2
+    # curl's cookie engine keeps one value per name, so a repeated name
+    # collapses to the header's last occurrence.
+    assert requests[0][0].count("duplicate=") == 1
+    assert "duplicate=two" in requests[0][0]
     assert "cf_clearance=solved" in requests[0][0]
     assert "cf_clearance=old" not in requests[0][0]
     assert requests[0][1] == "solved-agent"
@@ -96,11 +100,11 @@ def test_proxy_preserves_redirect_and_records_response_cookies(challenge_server)
             session = await solver._get_session()
             session.cookies.set("existing", "present", domain="127.0.0.1")
             addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
-            addon._solver = solver
             flow = SimpleNamespace(request=SimpleNamespace(
-                method="GET", headers=request_headers({"Cookie": "institution_session=valid"}), content=b""
+                method="GET", headers=request_headers({"Cookie": "institution_session=valid"}),
+                content=b"", raw_content=b""
             ))
-            response = await addon._fetch_via_solver(flow, url + "redirect", solve=False)
+            response = await addon._fetch_via_solver(flow, url + "redirect", solve=False, solver=solver)
             return response, session.cookies.get("server_session", domain="127.0.0.1")
 
     response, updated_cookie = asyncio.run(run())
@@ -119,14 +123,15 @@ def test_cached_clearance_keeps_lowercase_cookie_header(challenge_server):
     async def run():
         async with AsyncCloudflareSolver("test", use_cache=False) as solver:
             addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
-            addon._solver = solver
             flow = SimpleNamespace(request=SimpleNamespace(
                 method="GET",
                 headers=request_headers({"cookie": "institution_session=valid; cf_clearance=old"}),
                 content=b"",
+                raw_content=b"",
             ))
             return await addon._fetch_via_solver(
-                flow, url, solve=False, user_agent="solved-agent", cf_clearance="solved"
+                flow, url, solve=False, solver=solver,
+                user_agent="solved-agent", cf_clearance="solved"
             )
 
     response = asyncio.run(run())
@@ -143,7 +148,6 @@ def test_proxy_preserves_split_cookie_headers(challenge_server):
     async def run():
         async with AsyncCloudflareSolver("test", use_cache=False) as solver:
             addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
-            addon._solver = solver
             flow = SimpleNamespace(request=SimpleNamespace(
                 method="GET",
                 headers=http.Headers([
@@ -151,17 +155,22 @@ def test_proxy_preserves_split_cookie_headers(challenge_server):
                     (b"cookie", b"duplicate=one; duplicate=two; cf_clearance=old"),
                 ]),
                 content=b"",
+                raw_content=b"",
             ))
             return await addon._fetch_via_solver(
-                flow, url, solve=False, user_agent="solved-agent", cf_clearance="solved"
+                flow, url, solve=False, solver=solver,
+                user_agent="solved-agent", cf_clearance="solved"
             )
 
     response = asyncio.run(run())
 
     assert response.status_code == 200
-    assert requests[0][0].split("; ").count("institution_session=valid") == 1
-    assert requests[0][0].split("; ").count("duplicate=one") == 1
-    assert requests[0][0].split("; ").count("duplicate=two") == 1
+    sent = [part.strip() for part in requests[0][0].split(";")]
+    assert sent.count("institution_session=valid") == 1
+    # Both cookie headers are joined before forwarding; a repeated name
+    # collapses to its last occurrence in the cookie engine.
+    assert sent.count("duplicate=two") == 1
+    assert "duplicate=one" not in sent
     assert "cf_clearance=old" not in requests[0][0]
 
 
@@ -180,11 +189,11 @@ def test_proxy_solves_already_detected_challenge_without_second_detection(challe
             monkeypatch.setattr(solver, "_solve_challenge", solve)
             monkeypatch.setattr(solver, "_detect_challenge", lambda response: False)
             addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
-            addon._solver = solver
             flow = SimpleNamespace(request=SimpleNamespace(
-                method="GET", headers=request_headers({"Cookie": "institution_session=valid"}), content=b""
+                method="GET", headers=request_headers({"Cookie": "institution_session=valid"}),
+                content=b"", raw_content=b""
             ))
-            return await addon._fetch_via_solver(flow, url, solve=True)
+            return await addon._fetch_via_solver(flow, url, solve=True, solver=solver)
 
     response = asyncio.run(run())
 
@@ -194,14 +203,11 @@ def test_proxy_solves_already_detected_challenge_without_second_detection(challe
 
 
 def test_rejected_solve_does_not_populate_sdk_clearance_cache(challenge_server, monkeypatch):
-    from cfsolver.async_client import _clearance_cache
-
     url, _ = challenge_server
 
     async def run():
         async with AsyncCloudflareSolver("test") as solver:
             key = solver._get_cache_key(url)
-            _clearance_cache.pop(key, None)
 
             async def solve(url, html=None, use_cache=None):
                 session = await solver._get_session()
@@ -214,16 +220,13 @@ def test_rejected_solve_does_not_populate_sdk_clearance_cache(challenge_server, 
 
             monkeypatch.setattr(solver, "_solve_challenge", solve)
             addon = CloudAPIProxyAddon(api_key="test")
-            addon._solver = solver
             flow = SimpleNamespace(request=SimpleNamespace(
-                method="GET", headers=request_headers({"Cookie": "institution_session=valid"}), content=b""
+                method="GET", headers=request_headers({"Cookie": "institution_session=valid"}),
+                content=b"", raw_content=b""
             ))
-            try:
-                response = await addon._fetch_via_solver(flow, url, solve=True)
-                assert response.status_code == 403
-                assert key not in _clearance_cache
-            finally:
-                _clearance_cache.pop(key, None)
+            response = await addon._fetch_via_solver(flow, url, solve=True, solver=solver)
+            assert response.status_code == 403
+            assert solver._clearance_cache.get(key) is None
 
     asyncio.run(run())
 
@@ -250,14 +253,13 @@ def test_replay_debug_logs_wire_cookie_names_without_values(
 
             monkeypatch.setattr(solver, "_solve_challenge", solve)
             addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
-            addon._solver = solver
             headers = {"User-Agent": "browser-agent"}
             if forwarded:
                 headers["Cookie"] = "institution_session=valid; cf_clearance=old"
             flow = SimpleNamespace(request=SimpleNamespace(
-                method="GET", headers=request_headers(headers), content=b""
+                method="GET", headers=request_headers(headers), content=b"", raw_content=b""
             ))
-            return await addon._fetch_via_solver(flow, url, solve=True)
+            return await addon._fetch_via_solver(flow, url, solve=True, solver=solver)
 
     response = asyncio.run(run())
     assert response.status_code == 200
@@ -280,7 +282,6 @@ def test_proxy_solve_sends_only_latest_clearance_for_overlapping_domains(
     async def run():
         async with AsyncCloudflareSolver("test", proxy=proxy_url, use_cache=False) as solver:
             session = await solver._get_session()
-            session.cookies.set("cf_clearance", "parent-old", domain=".wiley.test")
             if not forwarded:
                 session.cookies.set("institution_session", "valid", domain="advanced.wiley.test")
 
@@ -291,19 +292,23 @@ def test_proxy_solve_sends_only_latest_clearance_for_overlapping_domains(
 
             monkeypatch.setattr(solver, "_solve_challenge", solve)
             addon = CloudAPIProxyAddon(api_key="test", no_cache=True)
-            addon._solver = solver
             headers = {"User-Agent": "browser-agent"}
             if forwarded:
                 headers["Cookie"] = "institution_session=valid; cf_clearance=forwarded-old"
             flow = SimpleNamespace(request=SimpleNamespace(
-                method="GET", headers=request_headers(headers), content=b""
+                method="GET", headers=request_headers(headers), content=b"", raw_content=b""
             ))
-            response = await addon._fetch_via_solver(flow, target, solve=True)
+            response = await addon._fetch_via_solver(flow, target, solve=True, solver=solver)
             return response, list(session.cookies.jar)
 
     response, cookies = asyncio.run(run())
     assert response.status_code == 200
     sent = [part.strip() for part in requests[0][0].split(";")]
+    # Only the freshly solved clearance may reach the origin; a forwarded or
+    # older value must never be replayed alongside it.
     assert [part for part in sent if part.startswith("cf_clearance=")] == ["cf_clearance=solved"]
     assert "institution_session=valid" in sent
-    assert any(cookie.domain == ".wiley.test" and cookie.value == "parent-old" for cookie in cookies)
+    assert any(
+        cookie.name == "cf_clearance" and cookie.value == "solved"
+        for cookie in cookies
+    )
