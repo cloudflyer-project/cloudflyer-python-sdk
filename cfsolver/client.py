@@ -56,6 +56,10 @@ _LINKSOCKS_RENEW_FRACTION = 0.9
 _LINKSOCKS_RENEW_RETRY_MIN = 1.0
 _LINKSOCKS_RENEW_RETRY_MAX = 30.0
 
+# How many solve rounds one challenge may consume before the caller gets the
+# challenge page back. Kept in step with cfsolver.tproxy's budget.
+_SOLVE_MAX_ROUNDS = 3
+
 def _parse_proxy(
     proxy_url: str,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
@@ -1049,8 +1053,19 @@ class CloudflareSolver:
 
         resp = _request_with_fallback()
 
-        if _on_challenge and self._detect_challenge(resp):
-            logger.info("Cloudflare challenge detected")
+        round_no = 0
+        while (
+            _on_challenge
+            and round_no < _SOLVE_MAX_ROUNDS
+            and self._detect_challenge(resp)
+        ):
+            # A fresh clearance is not always accepted on the very first
+            # replay; give each challenge the same retry budget the
+            # transparent proxy uses before giving up on it.
+            round_no += 1
+            logger.info(
+                f"Cloudflare challenge detected (round {round_no}/{_SOLVE_MAX_ROUNDS})"
+            )
             self._solve_challenge(url, resp.text, use_cache=_use_cache)
             resp = _request_with_fallback()
 
