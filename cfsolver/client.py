@@ -50,6 +50,12 @@ from .exceptions import (
 
 logger = logging.getLogger(__name__)
 
+# Renew the LinkSocks tunnel once 90% of its TTL has elapsed, retrying failed
+# attempts with backoff until the tunnel lapses.
+_LINKSOCKS_RENEW_FRACTION = 0.9
+_LINKSOCKS_RENEW_RETRY_MIN = 1.0
+_LINKSOCKS_RENEW_RETRY_MAX = 30.0
+
 
 def _parse_proxy(
     proxy_url: str,
@@ -180,6 +186,9 @@ class CloudflareSolver:
         self._connect_lock = threading.RLock()
         self._closed = False
         self._clearance_cache = ClearanceCache()
+        self._linksocks_connected_at: Optional[float] = None
+        self._renew_stop: Optional[threading.Event] = None
+        self._renew_thread: Optional[threading.Thread] = None
 
         # Session state
         self._session: Optional[Session] = None
@@ -289,6 +298,114 @@ class CloudflareSolver:
                 config["url"] = self._normalize_ws_url(config["url"])
             return config
 
+    def _renew_linksocks(self) -> Optional[Dict[str, Any]]:
+        """Extend the live tunnel in place via /renewLinkSocks.
+
+        Returns the renewed config, or None when the service no longer
+        recognises the credential (410) so the caller can request a new tunnel.
+        """
+        config = self._linksocks_config
+        if not config:
+            return None
+        payload = {"url": config["url"], "token": config["token"]}
+        if config.get("connector_token"):
+            payload["connector_token"] = config["connector_token"]
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        with Session(verify=False, proxy=self.api_proxy) as s:
+            resp = s.post(
+                f"{self.api_base}/renewLinkSocks", json=payload, headers=headers
+            )
+            if resp.status_code == 410:
+                return None
+            if resp.status_code != 200:
+                error_detail = f"HTTP {resp.status_code}"
+                try:
+                    error_data = resp.json()
+                    if isinstance(error_data, dict) and "detail" in error_data:
+                        error_detail = error_data["detail"]
+                except:
+                    error_detail = resp.text or error_detail
+                raise CFSolverConnectionError(
+                    f"Failed to renew linksocks config: {error_detail}"
+                )
+            renewed = resp.json()
+        if "url" in renewed:
+            renewed["url"] = self._normalize_ws_url(renewed["url"])
+        return renewed
+
+    def _linksocks_ttl(self) -> float:
+        if not self._linksocks_config:
+            return 0.0
+        try:
+            return float(self._linksocks_config.get("ttl") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _start_renewal(self) -> None:
+        """Arm the background renewal loop when a TTL was reported."""
+        self._stop_renewal()
+        if self._linksocks_ttl() <= 0:
+            return
+        stop = threading.Event()
+        self._renew_stop = stop
+        self._renew_thread = threading.Thread(
+            target=self._renew_loop, args=(stop,), daemon=True
+        )
+        self._renew_thread.start()
+
+    def _stop_renewal(self) -> None:
+        stop = self._renew_stop
+        self._renew_stop = None
+        if stop is not None:
+            stop.set()
+
+    def _renew_loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            ttl = self._linksocks_ttl()
+            if ttl <= 0 or self._linksocks_connected_at is None:
+                return
+            wait = ttl * _LINKSOCKS_RENEW_FRACTION
+            elapsed = time.time() - self._linksocks_connected_at
+            if elapsed < wait and stop.wait(wait - elapsed):
+                return
+            while True:
+                current = self._linksocks_config
+                if current is None:
+                    return
+                try:
+                    renewed = self._renew_linksocks()
+                except Exception as exc:
+                    logger.warning("LinkSocks tunnel renewal failed: %s", exc)
+                    renewed = False
+                if renewed is None:
+                    logger.warning(
+                        "LinkSocks credential is no longer renewable; "
+                        "dropping the tunnel so the next solve reconnects"
+                    )
+                    # The service no longer knows this credential; drop the dead
+                    # client so the next connect() fetches a fresh tunnel.
+                    try:
+                        self._stop_client()
+                    except Exception as exc:
+                        logger.warning("Failed to drop stale LinkSocks client: %s", exc)
+                    return
+                if renewed:
+                    if self._linksocks_config is not current:
+                        return
+                    current.update(renewed)
+                    self._linksocks_connected_at = time.time()
+                    logger.info(
+                        "LinkSocks tunnel renewed in place (ttl=%s)",
+                        renewed.get("ttl"),
+                    )
+                    break
+                delay = min(
+                    max(ttl / 10.0, _LINKSOCKS_RENEW_RETRY_MIN),
+                    _LINKSOCKS_RENEW_RETRY_MAX,
+                )
+                if stop.wait(delay):
+                    return
+
     def _connect(self, timeout: float = 10.0):
         """Connect while retaining ownership of setup, connection and worker tasks."""
         with self._connect_lock:
@@ -363,6 +480,8 @@ class CloudflareSolver:
                         )
                     )
                 logger.info("LinkSocks provider established")
+                self._linksocks_connected_at = time.time()
+                self._start_renewal()
             except BaseException as e:
                 self._stop_client()
                 if not isinstance(e, Exception):
@@ -376,6 +495,7 @@ class CloudflareSolver:
 
     def _stop_client(self):
         """Cancel on the owning loop and wait for all tunnel cleanup to finish."""
+        self._stop_renewal()
         self._client_stop.set()
         loop, task, worker = self._client_loop, self._client_task, self._client_thread
         if loop and task and not loop.is_closed():
@@ -392,6 +512,7 @@ class CloudflareSolver:
         self._client_loop = None
         self._client_thread = None
         self._linksocks_config = None
+        self._linksocks_connected_at = None
         self._client_ready.clear()
 
     def is_connected(self) -> bool:
@@ -1007,6 +1128,7 @@ class CloudflareSolver:
     def close(self):
         with self._request_lock, self._connect_lock:
             self._closed = True
+            self._stop_renewal()
             try:
                 if self._session:
                     try:
